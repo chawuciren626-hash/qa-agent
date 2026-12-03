@@ -168,7 +168,8 @@ function pairsOf(request: FetchRequest): Array<[string, string]> {
 /** The requests that name an Agent under a Project that has no such Agent. */
 const strayRequests = (requests: readonly FetchRequest[]) =>
   requests.flatMap((r) =>
-    pairsOf(r)
+    // qa is a reserved project route namespace, not an Agent id.
+    (r.method === "GET" && /^\/api\/projects\/[^/]+\/agents\/qa\/capability-events$/.test(r.path) ? [] : pairsOf(r))
       .filter(([projectId, agentId]) => !(AGENTS[projectId] ?? []).includes(agentId))
       .map(([projectId, agentId]) => `${r.method} ${r.path} names ${agentId} under ${projectId}`),
   );
@@ -185,6 +186,7 @@ function twoProjectServer() {
     const { method, path } = request;
     if (path === "/api/me") return json(ADMIN_ME);
     if (path === "/api/me/prefs") return json({ prefs: {} });
+    if (method === "GET" && /^\/api\/projects\/[^/]+\/agents\/qa\/capability-events$/.test(path)) return json({events: [], count: 0});
     if (path === "/api/projects") {
       return json({
         projects: listed.map((projectId) => ({

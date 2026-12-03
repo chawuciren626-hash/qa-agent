@@ -69,10 +69,6 @@ const object = value => value !== null && typeof value === 'object' && !Array.is
 export function validateToolPayload(toolId, payload) {
   const fail = detail => { throw new CommandUsageError(`Invalid ${toolId} payload: ${detail}`); };
   if (!object(payload)) fail('expected JSON object');
-  // Agent-supplied actor names are not authenticated human approvals.
-  if (toolId === 'expectation.confirm' &&
-      (!Array.isArray(payload.confirmations) || payload.confirmations.length !== 0))
-    fail('human confirmations require the authenticated confirmation gate; agent calls only sanitize proposals');
   const allowed = {
     'requirement.testability': ['requirement'], 'requirement.acceptance': ['requirement'],
     'testpoint.coverage': ['requirements', 'test_points', 'cases', 'enforce'],
@@ -95,6 +91,10 @@ export function validateToolPayload(toolId, payload) {
     'verdict.cap': ['exec'], 'expectation.confirm': ['proposals', 'confirmations'],
   }[toolId] ?? [];
   for (const key of required) if (!(key in payload)) fail(`missing ${key}`);
+  // Agent-supplied actor names are not authenticated human approvals.
+  if (toolId === 'expectation.confirm' &&
+      (!Array.isArray(payload.confirmations) || payload.confirmations.length !== 0))
+    fail('human confirmations require the authenticated confirmation gate; agent calls only sanitize proposals');
   for (const key of ['requirement', 'document', 'plan', 'case', 'exec_ir', 'failed_step', 'baseline',
     'preflight', 'replay']) {
     if (payload[key] !== undefined && !object(payload[key])) fail(`${key} must be an object`);
