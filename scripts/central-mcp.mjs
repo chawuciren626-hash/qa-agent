@@ -39,7 +39,7 @@ import { createInterface } from 'node:readline';
 import { runDirectory } from './design-quality.mjs';
 import { bindProductCommandPaths } from './product-layout.mjs';
 import { executeAction } from './structured-actions.mjs';
-import { readRuntimeState } from './tool-gate.mjs';
+import { CALLABLE_STAGE_TOOL_IDS, readRuntimeState } from './tool-gate.mjs';
 
 const ROOT = resolve(import.meta.dirname, '..');
 const SERVER_NAME = 'aitest-internal-tools';
@@ -60,16 +60,19 @@ export const mcpToolName = toolId => toolId.replace(/[^a-zA-Z0-9_-]/g, '_');
 /**
  * 阶段工具目录：只列**真正可调用**的确定性工具。
  *
+ * P0-5：这份清单从 tool-gate 的 CALLABLE_STAGE_TOOL_IDS **派生**，不再手抄。
+ * 在此之前这里是第三份手抄白名单（台账 / 阶段注册表 / MCP 下发各一份），
+ * 靠人记着对齐——2026-12-02 新增判定链三件套（verdict.cap 等）时它就漏了，
+ * MCP 下发看不见新工具，还是联合校验断言（tests/acceptance/
+ * authorization-surface-union.test.mjs）在 CI 上拦下来的。派生之后这种漂移
+ * 在编译期就不存在了。
+ *
  * `BROWSER_STAGE_TOOLS`（dom.snapshot / login.captcha_chain）不在这里：它们由
  * browser-task 在浏览器宿主里执行，入参是页面状态而不是 JSON payload，硬塞进
  * tools/call 只会让 agent 以为传个 payload 就能跑。它们仍属于能力目录，走
  * `dom.snapshot` / `login_captcha_chain` 这两个 action。
  */
-const TOOL_IDS = Object.freeze([
-  'requirement.testability', 'requirement.acceptance', 'testpoint.coverage', 'irval.check',
-  'plan.gates', 'report.reviewer', 'defect.evidence', 'defect.tools',
-  'regression.impact', 'regression.select',
-]);
+const TOOL_IDS = Object.freeze([...CALLABLE_STAGE_TOOL_IDS]);
 
 /**
  * payload 的结构化契约，供 MCP `inputSchema` 使用。
@@ -113,6 +116,20 @@ const PAYLOAD_SCHEMAS = Object.freeze({
   'regression.select': {
     required: ['cases'],
     properties: { cases: { type: 'array' }, tier: { type: 'string', enum: ['smoke', 'core', 'full'] }, budget_s: { type: 'integer', minimum: 0 } },
+  },
+  // P0-1c 判定链三件套（P0-5 随派生清单一并下发）。键集与
+  // stage-tool-runtime 的 validateToolPayload 逐键对齐——两边由联合校验断言。
+  'verdict.cap': {
+    required: ['exec'],
+    properties: { exec: { type: 'object' }, store: { type: 'array' }, project: { type: 'string' }, module: { type: 'string' }, case_ref: { type: 'string' } },
+  },
+  'expectation.confirm': {
+    required: ['proposals', 'confirmations'],
+    properties: { proposals: { type: 'array' }, confirmations: { type: 'array', maxItems: 0 }, now: { type: 'string' } },
+  },
+  'expectation.diff': {
+    required: [],
+    properties: { old: { type: 'object' }, new: { type: 'object' } },
   },
 });
 

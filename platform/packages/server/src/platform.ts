@@ -109,6 +109,8 @@ import { AgentConfigService } from "./services/agent-config-service.js";
 import { SnapshotService } from "./services/snapshot-service.js";
 import { AgentRoutes } from "./services/agent-routes.js";
 import { McpCatalogRoutes } from "./http/routes/mcp-catalog.js";
+import { QaDailyOpsTicker, QaDailyOps } from "./runtime/qa-daily-ops.js";
+import { QaGlobalTaskRoutes } from "./http/routes/qa-global-tasks.js";
 import { AgentService } from "./services/agent-service.js";
 import { MemoryService } from "./services/memory-service.js";
 import { BenchmarkService } from "./services/benchmark-service.js";
@@ -239,6 +241,7 @@ export class Startup {
   @Use() private readonly orgScheduler!: OrgScheduler;
   @Use() private readonly exchangeOutbox!: ExchangeOutboxScheduler;
   @Use() private readonly localExchange!: LocalExchangePolling;
+  @Use() private readonly qaDailyOps!: QaDailyOps;
   @Use() private readonly sessionService!: SessionServiceIface;
   @Use() private readonly machines!: Machines;
   @Use() private readonly errors!: Errors;
@@ -262,6 +265,7 @@ export class Startup {
     // a delivery pass must never hold up the boot (its errors land in the outbox rows).
     this.exchangeOutbox.start();
     this.localExchange.start();
+    this.qaDailyOps.start();
     // Startup adoption sweep: fold Trace-only Sessions into the index. Fire-and-forget —
     // a broken trace shard must not block the boot.
     void this.sessionService.adoptUnmanagedTraceSessions().catch((err: unknown) => {
@@ -472,6 +476,7 @@ export class TracesModule {}
     BenchmarkService,
     AgentRoutes,
     McpCatalogRoutes,
+    QaGlobalTaskRoutes,
   ],
   exports: [AgentConfig, Snapshots, AgentLifecycle, Memory, Benchmarks],
 })
@@ -583,6 +588,7 @@ export class TaskExchangeModule {}
     AgentApiModule,
     TaskExchangeModule,
     TaskPlatformIntegrationModule,
+    QaDailyOpsTicker,
     Startup,
   ],
 })

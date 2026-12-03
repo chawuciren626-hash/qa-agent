@@ -44,5 +44,14 @@ class Store:
     def plans_of_case(self, case_ref: str) -> list[dict[str, Any]]:
         return [d for d in self.by_type("plan") if d.get("case_ref") == case_ref]
 
+    def versions_of(self, pid: str) -> list[dict[str, Any]]:
+        """同一 ID 的全部历史版本，按版本号升序。
+
+        V-40（预期漂移）需要它：判断"改了几次"必须看历史，
+        只看最新一版永远算不出次数——这是这条规则唯一的数据依赖。
+        """
+        rows = [(k[1], v) for k, v in self._docs.items() if k[0] == pid]
+        return [doc for _, doc in sorted(rows, key=lambda kv: kv[0])]
+
     def __len__(self) -> int:
         return len(self._docs)

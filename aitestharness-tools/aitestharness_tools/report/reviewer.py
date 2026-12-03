@@ -9,21 +9,71 @@ from __future__ import annotations
 from collections import Counter
 from datetime import date
 
-__all__ = ["extract_facts", "RiskLedger", "REVIEWER_PROMPT"]
+from ..expectation.confirm import expectation_fingerprint
+
+__all__ = ["extract_facts", "expectation_diff", "RiskLedger", "REVIEWER_PROMPT"]
 
 _VERDICTS = ("pass", "fail", "flaky", "skipped", "inconclusive")
 
 
-def extract_facts(execs: list[dict]) -> dict:
+def expectation_diff(old_test_point: dict | None, new_test_point: dict | None) -> dict:
+    """两版 test_point 的预期指纹变化（P0-2：预期指纹变化在 run 报告显式列出）。
+
+    指纹杆秤与 V-40 同源（irval._expectation_fingerprint）：**不含 source/state**——
+    补溯源、人转正不算"改预期"；改 observable / matcher / value / statement 才算。
+    这杆秤的激励必须对：把"认真补溯源"算成漂移，团队就会停止溯源。
+
+    输出直接进 facts 段（extract_facts 的 expectation_changes 入参），
+    报告 agent 只许原样转抄，不许改写——变了哪条预期是程序对比的事实，
+    不是 agent 的观点。
+    """
+    def expected_of(tp: dict | None) -> dict[str, dict]:
+        rows = {}
+        for i, item in enumerate((tp or {}).get("expected") or []):
+            if isinstance(item, dict):
+                pid = item.get("id") or f"E-{i + 1:02d}"
+                rows[str(pid)] = item
+        return rows
+
+    old_rows, new_rows = expected_of(old_test_point), expected_of(new_test_point)
+    changed, added, removed, unchanged = [], [], [], []
+    for pid, new in new_rows.items():
+        old = old_rows.get(pid)
+        if old is None:
+            added.append({"id": pid, "fingerprint": expectation_fingerprint(new)})
+        elif expectation_fingerprint(old) != expectation_fingerprint(new):
+            changed.append({"id": pid,
+                            "from": expectation_fingerprint(old),
+                            "to": expectation_fingerprint(new)})
+        else:
+            unchanged.append(pid)
+    for pid, old in old_rows.items():
+        if pid not in new_rows:
+            removed.append({"id": pid, "fingerprint": expectation_fingerprint(old)})
+    return {
+        "changed": changed,
+        "added": added,
+        "removed": removed,
+        "unchanged_ids": sorted(unchanged),
+        "summary": f"{len(changed)} 改动 / {len(added)} 新增 / {len(removed)} 移除 / {len(unchanged)} 未变",
+    }
+
+
+def extract_facts(execs: list[dict], *, expectation_changes: dict | None = None) -> dict:
     """从一批 exec IR 抽取 facts。所有数字均直接来自 exec，报告 agent 不得改写。
 
     facts 结构：
       runs / verdicts{pass,fail,...} / pass_rate /
       top_failures(按 plan 聚合) / inconclusive_reasons(kind 计数) /
       flaky_plans / duration_s_total
+    expectation_changes（P0-2）：expectation_diff 的结果原样带入——
+    预期指纹变化必须在 run 报告显式列出，且这段由程序对比产出，
+    agent 只许转抄不许改写。缺省不带（无历史版本的 run 不硬凑）。
     """
     if not execs:
-        return {"runs": 0, "note": "无可统计的执行记录（允许空输出）"}
+        # 空 execs 是合法事实（本轮没跑）；预期变化清单与执行统计独立，照样列出。
+        return {"runs": 0, "note": "无可统计的执行记录（允许空输出）",
+                **({"expectation_changes": expectation_changes} if expectation_changes else {})}
     verdict_counts = Counter()
     by_plan: dict[str, list[str]] = {}
     inconcl_kinds: Counter = Counter()
@@ -51,6 +101,9 @@ def extract_facts(execs: list[dict]) -> dict:
         "flaky_plans": sorted(flaky),
         "inconclusive_reasons": dict(inconcl_kinds),
         "duration_s_total": total_ms // 1000,
+        # P0-2：预期指纹变化显式列出（程序对比产出，agent 只许转抄）。无则不带，
+        # 不硬凑一个空段——"没有变化"和"没对比过"是两个事实。
+        **({"expectation_changes": expectation_changes} if expectation_changes else {}),
     }
 
 

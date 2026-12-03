@@ -42,7 +42,9 @@ import {
 import type { MCPServerConfig } from "@prismshadow/penguin-core";
 import { Bind, Component, Use } from "@prismshadow/penguin-core/kernel";
 import type { DatabaseSync } from "node:sqlite";
-import type { Db } from "../../hmr/capabilities.js";
+import type { Db, Channels } from "../../hmr/capabilities.js";
+import type { ChannelHub } from "../../runtime/channel.js";
+import { recordCapabilityEvent, publishCapabilityEvent } from "../../services/qa-capability-events.js";
 import type { AppEnv } from "../../auth/middleware.js";
 import type { Sessions as ManagerIface } from "../../runtime/session-manager.js";
 import type { AgentConfig } from "../../mechanisms/agents.js";
@@ -180,6 +182,8 @@ export class McpCatalogRoutes {
   @Use() private readonly access!: Access;
   @Use() private readonly agentConfig!: AgentConfig;
   @Use() private readonly manager!: ManagerIface;
+  /** P0-4 通知链：MCP 目录变更（登记/启停/分配/撤销）推 capability_changed。 */
+  @Use() private readonly channels!: Channels;
   @Bind("McpCatalog.routes") routes!: Hono<AppEnv>;
 
   setup() {
@@ -191,9 +195,27 @@ export class McpCatalogRoutes {
       return value as string;
     };
 
+    /**
+     * 审计与通知是同一件事的两个侧面：审计回答"谁在什么时候动了什么"（管理员查），
+     * capability 事件回答"我能用的东西变了吗"（用户感知）。都从这一个汇聚点走——
+     * 写路由只调 audit()，不各自记事件（否则一定有路由忘）。
+     * 通知失败不影响审计与业务（旁路不是闸门）。
+     */
     const audit = (actor: string, serverName: string, action: string, detail = "") => {
       db.prepare("INSERT INTO mcp_server_audit(server_name,action,actor,detail,created_at) VALUES (?,?,?,?,?)")
         .run(serverName, action, actor, detail, now());
+      try {
+        publishCapabilityEvent(this.channels as unknown as Pick<ChannelHub, "broadcast">,
+          recordCapabilityEvent(db, {
+            eventType: "mcp_catalog",
+            scope: "global",             // MCP 目录是全局能力面（admin 路由，无项目归属）
+            capabilityId: serverName,
+            summary: `MCP 服务 ${serverName} ${action}${detail ? `：${detail}` : ""}`,
+            changedBy: actor,
+          }));
+      } catch {
+        // 旧库未迁移（qa_capability_events 不存在）时：审计照常，通知跳过
+      }
     };
 
     /**

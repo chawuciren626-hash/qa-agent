@@ -73,6 +73,9 @@ import {
   type PluginTables,
 } from "@prismshadow/penguin-core";
 import type { Config, Db, Hmr, Reassembly, ReassemblyChange } from "../../hmr/capabilities.js";
+import type { Channels } from "../../hmr/capabilities.js";
+import type { ChannelHub } from "../../runtime/channel.js";
+import { recordCapabilityEvent, publishCapabilityEvent } from "../../services/qa-capability-events.js";
 import {
   discoverBuiltinPlugins,
   PACKAGE_NAME,
@@ -127,6 +130,11 @@ export interface InstalledPluginsDeps {
    * the model config changes under.
    */
   syncFleet: (projectId: string) => void;
+  /**
+   * P0-4 通知链：插件变更事件出口（安装/归档/移除/清单重写）。可选——测试装配
+   * 可以不给；生产装配给 record+publish 的组合。失败不拦业务（旁路不是闸门）。
+   */
+  announce?: (change: { projectId: string; action: string; pluginName: string; actor: string }) => void;
 }
 
 export function installedPluginRoutes(deps: InstalledPluginsDeps): Hono<AppEnv> {
@@ -426,6 +434,7 @@ export function installedPluginRoutes(deps: InstalledPluginsDeps): Hono<AppEnv> 
         await list(projectId, installed.name, {}, deps.machineId);
         deps.syncFleet(projectId);
       }
+      deps.announce?.({ projectId, action: "install", pluginName: installed.name, actor: c.var.user.userId });
       return c.json(await answer(projectId, installed));
     }
     // A plugin the build ships is already on the machine: asking for it is consent, not a
@@ -452,6 +461,7 @@ export function installedPluginRoutes(deps: InstalledPluginsDeps): Hono<AppEnv> 
       );
       deps.syncFleet(projectId);
     }
+    deps.announce?.({ projectId, action: "install", pluginName: source.name, actor: c.var.user.userId });
     return c.json(await answer(projectId, installed));
   });
 
@@ -492,6 +502,7 @@ export function installedPluginRoutes(deps: InstalledPluginsDeps): Hono<AppEnv> 
       await list(projectId, installed.name, {}, deps.machineId);
       deps.syncFleet(projectId);
     }
+    deps.announce?.({ projectId, action: "archive-install", pluginName: installed.name, actor: c.var.user.userId });
     return c.json(await answer(projectId, installed), 201);
   });
 
@@ -532,6 +543,7 @@ export function installedPluginRoutes(deps: InstalledPluginsDeps): Hono<AppEnv> 
       }
     }
     deps.syncFleet(projectId);
+    deps.announce?.({ projectId, action: "remove", pluginName: specifier, actor: c.var.user.userId });
     return c.json(await view(projectId));
   });
 
@@ -564,6 +576,7 @@ export function installedPluginRoutes(deps: InstalledPluginsDeps): Hono<AppEnv> 
       all: Object.fromEntries(names.map((s) => [s, tables.all[s] ?? {}])),
     }));
     deps.syncFleet(projectId);
+    deps.announce?.({ projectId, action: "relist", pluginName: names.length === 1 ? names[0]! : `${names.length} 个插件`, actor: c.var.user.userId });
     return c.json(await view(projectId));
   });
 
@@ -592,6 +605,8 @@ export class InstalledPluginRoutes {
   @Use() private readonly machines!: Machines;
   @Use() private readonly db!: Db;
   @Use() private readonly packages!: PluginPackages;
+  /** P0-4 通知链：插件变更（安装/归档/移除/清单重写）推 capability_changed。 */
+  @Use() private readonly channels!: Channels;
   @Bind("InstalledPluginRoutes.routes") routes!: Hono<AppEnv>;
   setup() {
     const hmr = this.hmr;
@@ -616,6 +631,25 @@ export class InstalledPluginRoutes {
       packages: this.packages,
       // The plugin list rides the same trip the model config takes to a Project's machines.
       syncFleet: (projectId) => void this.machines.syncConfigEverywhere(projectId),
+      // P0-4 通知链：落库（append-only）+ SSE 推送；旁路不是闸门，失败不拦插件操作。
+      announce: ({ projectId, action, pluginName, actor }) => {
+        try {
+          publishCapabilityEvent(
+            this.channels as unknown as Pick<ChannelHub, "broadcast" | "get">,
+            recordCapabilityEvent(this.db as unknown as DatabaseSync, {
+              eventType: "plugin",
+              scope: "project",
+              projectId,
+              capabilityId: pluginName,
+              summary: `插件 ${pluginName} 已${action === "install" || action === "archive-install" ? "安装" : action === "remove" ? "移除" : action === "relist" ? "更新清单" : action}（${action}）`,
+              changedBy: actor,
+            }),
+            this.db as unknown as DatabaseSync,
+          );
+        } catch {
+          // 旧库未迁移或 hub 不可用：插件操作照常完成
+        }
+      },
     });
   }
 }

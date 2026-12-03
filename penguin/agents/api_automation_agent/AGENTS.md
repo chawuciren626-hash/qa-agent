@@ -54,6 +54,11 @@
 - `execution/api/task.json`：执行器生成
 - 一句话交接：通过 / 失败 / 未完成各多少，哪些用例没跑，缺什么才能跑
 
+## 收尾判定纪律（R1~R5）
+- 接口执行的 pass 同样先过 `verdict.cap`（exec + 同链路产物），无 verified decide 断言
+  背书的 pass 封顶为 inconclusive；finish 回填 counts 的 `pass` 必须与 `verified_pass` 相等。
+- 执行中补的新预期只能以 unverified proposal 进确认卡点，不自己标 verified。
+
 ## 什么算合格
 
 1. 每条场景能追回一个真实 case_id，expected 与设计原文完全一致

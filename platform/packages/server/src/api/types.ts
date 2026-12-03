@@ -3578,7 +3578,27 @@ export type ScheduleServerEvent =
   /** A workbench of the Agent was (re)loaded — its folder changed, a reload was requested, or a version was restored. */
   | { type: "workbench_updated"; projectId: string; agentId: string; workbench: WorkbenchInfo }
   /** A workbench's folder is gone — removed from the Web App or deleted on disk. */
-  | { type: "workbench_removed"; projectId: string; agentId: string; workbenchId: string };
+  | { type: "workbench_removed"; projectId: string; agentId: string; workbenchId: string }
+  /**
+   * P0-4c：能力变更事实（后台改 Agent 配置/Skill/MCP/插件 → 用户端 3 秒内可见）。
+   * 事件是**事实**不是命令：summary 只写"什么变了"，客户端怎么反应（toast/静默刷新）
+   * 是客户端的事。SSE 只达在线者；离线补齐走 GET .../qa/capability-events?since=游标
+   * （拉取即回执）。scope=project 的事件只对该项目的页面 toast，global 全员可见。
+   */
+  | { type: "qa_reconcile_findings"; projectId: string; findings: number; findingsByKind: Record<string, number>; sweptAt: string }
+  | {
+      type: "capability_changed";
+      eventId: string;
+      eventType: "agent_config" | "skill" | "mcp_catalog" | "plugin" | "model" | "other";
+      scope: "project" | "global";
+      projectId: string | null;
+      agentId: string | null;
+      capabilityId: string;
+      versionFrom: string | null;
+      versionTo: string | null;
+      summary: string;
+      occurredAt: string;
+    };
 
 // ---------------------------------------------------------------------------
 // Trace browsing and performance analysis

@@ -104,14 +104,21 @@ export function migrate(
       deferred.push(m.name);
       continue;
     }
+    const foreignKeys = Number((db.prepare("PRAGMA foreign_keys").get() as { foreign_keys: number }).foreign_keys);
+    if (m.foreignKeysOff) db.exec("PRAGMA foreign_keys = OFF");
     db.exec("BEGIN");
     try {
       m.up(db);
+      if (m.foreignKeysOff && db.prepare("PRAGMA foreign_key_check").all().length) {
+        throw new Error(`migration ${m.name} would leave invalid foreign keys`);
+      }
       record.run(m.name, new Date().toISOString());
       db.exec("COMMIT");
     } catch (err) {
       db.exec("ROLLBACK");
       throw new Error(`migration ${m.name} failed: ${String(err)}`, { cause: err });
+    } finally {
+      if (m.foreignKeysOff) db.exec(`PRAGMA foreign_keys = ${foreignKeys}`);
     }
     applied.push(m.name);
   }

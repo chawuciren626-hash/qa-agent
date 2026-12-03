@@ -90,10 +90,13 @@ import { taskAttachments } from "./steps/2026-11-21-task-attachments.js";
 import { endDimensions } from "./steps/2026-11-21-end-dimensions.js";
 import { changeSource } from "./steps/2026-11-22-change-source.js";
 import { originEnum } from "./steps/2026-11-22-origin-enum.js";
+import { p1TaskDecouple } from "./steps/2026-12-03-p1-task-decouple.js";
+import { p3MapEntities } from "./steps/2026-12-03-p3-map-entities.js";
 import { taskPlatformEventRetry } from "./steps/2026-11-23-task-platform-event-retry.js";
 import { taskPlatformPackageBackfill } from "./steps/2026-11-23-task-platform-package-backfill.js";
 import { accountIdentityDirectMigration } from "./steps/2026-11-23-account-identity-direct.js";
 import { userDisabled } from "./steps/2026-11-24-user-disabled.js";
+import { capabilityEvents } from "./steps/2026-12-02-capability-events.js";
 
 export type { Migration } from "./migration.js";
 export { IrreversibleMigrationError, UnknownMigrationError, appliedMigrations } from "./runner.js";
@@ -149,10 +152,13 @@ export const MIGRATIONS: readonly Migration[] = [
   endDimensions,
   changeSource,
   originEnum,
+  p1TaskDecouple,
+  p3MapEntities,
   taskPlatformEventRetry,
   taskPlatformPackageBackfill,
   accountIdentityDirectMigration,
   userDisabled,
+  capabilityEvents,
 ];
 
 /**

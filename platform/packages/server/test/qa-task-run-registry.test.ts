@@ -25,6 +25,7 @@ beforeEach(() => {
   db.exec(`
     CREATE TABLE qa_tasks (
       task_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, session_id TEXT NOT NULL,
+      flow TEXT NOT NULL DEFAULT 'full',
       env TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '',
       status TEXT NOT NULL DEFAULT 'active', owner_user_id TEXT,
       scope_json TEXT NOT NULL DEFAULT '{}', sut_version TEXT, context_snapshot_id TEXT,
@@ -32,6 +33,7 @@ beforeEach(() => {
       created_by TEXT NOT NULL, updated_at TEXT NOT NULL
     );
     CREATE UNIQUE INDEX idx_qa_tasks_session ON qa_tasks(session_id);
+    CREATE TABLE qa_task_sessions(task_id TEXT NOT NULL,session_id TEXT NOT NULL UNIQUE,attached_at TEXT NOT NULL,attached_by TEXT NOT NULL,PRIMARY KEY(task_id,session_id));
     CREATE TABLE qa_runs (
       run_id TEXT NOT NULL, task_id TEXT NOT NULL, project_id TEXT NOT NULL,
       session_id TEXT NOT NULL, env TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT 'run',

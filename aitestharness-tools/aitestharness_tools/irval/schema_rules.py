@@ -336,8 +336,86 @@ def check_ref(doc: dict, findings: list[E.Finding]) -> None:
             return
 
 
-# ------------------------------------------------------------------ 主入口
+def check_expectation_provenance(doc: dict, findings: list[E.Finding]) -> None:
+    """V-39 前置：`expected[].source/state` 与 `verdict_cap` 的**结构**校验（v1.1）。
 
+    只管形状与自相矛盾，不管枚举取值——取值合法性由 V-02 按路径判定，
+    重复判定会让同一个错误报两个码，破坏"一个用例只触发一个码"的正交约定。
+
+    三条这里必须拦的自相矛盾：
+
+    1. `source` 写成字符串。常见错法是把 `assertions[].source`（引用型）
+       的写法照搬到 `expected[].source`（对象型）。**报错而不是猜**——
+       猜错的后果是溯源信息静默变成一句 `TP-x@1#E-01` 文本。
+    2. 有 `state: verified` 却没有 `source`。R1 说得很清楚：无源即无信，
+       没有来源却标已确认，等于自己给自己发信用证明。
+    3. `source.type: model` 配 `state: verified`。这是 R2 的唯一硬点：
+       模型生成的预期只能由人转正，程序不得代劳。
+    """
+    # ---- test_point.expected[] ----
+    for i, item in enumerate(doc.get("expected") or []):
+        if not isinstance(item, dict):
+            continue
+        source = item.get("source")
+        state = item.get("state")
+
+        if source is not None and not isinstance(source, dict):
+            findings.append(E.Finding(
+                "V-39", E.SCHEMA_EXPECT_SOURCE_INVALID, f"expected[{i}].source",
+                "`expected[].source` 必须是对象 `{type, ref, quote}`；"
+                "若想写引用请用 `case.assertions[].source`（两者语义不同，见契约附录 C）",
+            ))
+            return
+
+        if isinstance(source, dict):
+            if "type" not in source:
+                findings.append(E.Finding(
+                    "V-39", E.SCHEMA_EXPECT_SOURCE_INVALID, f"expected[{i}].source.type",
+                    "`source` 必须给 `type`（doc/human/derived/model），否则无法判断这条预期凭什么可信",
+                ))
+                return
+            # R2：模型推导不得自证
+            if source.get("type") == "model" and state == "verified":
+                findings.append(E.Finding(
+                    "V-39", E.SCHEMA_EXPECT_SOURCE_INVALID, f"expected[{i}].state",
+                    "`source.type=model` 不能标 `verified`——模型推测的预期只能由人转正（R2）",
+                ))
+                return
+
+        # R1：无源不得 verified
+        if state == "verified" and source is None:
+            findings.append(E.Finding(
+                "V-39", E.SCHEMA_EXPECT_SOURCE_INVALID, f"expected[{i}].state",
+                "没有 `source` 却标 `verified`——无源即无信（R1），请补来源或改回 `unverified`",
+            ))
+            return
+
+    # ---- exec.verdict_cap ----
+    cap = doc.get("verdict_cap")
+    if cap is None:
+        return
+    if not isinstance(cap, dict):
+        findings.append(E.Finding(
+            "V-39", E.SCHEMA_VERDICT_CAP_INVALID, "verdict_cap",
+            "`verdict_cap` 必须是对象 `{ceiling, applied, reason, unverified_assertions}`",
+        ))
+        return
+    if "applied" in cap and not isinstance(cap["applied"], bool):
+        findings.append(E.Finding(
+            "V-39", E.SCHEMA_VERDICT_CAP_INVALID, "verdict_cap.applied",
+            "`applied` 必须是布尔——写 `\"false\"` 字符串会被当成真值，压低的结论就漏报了",
+        ))
+        return
+    asserts = cap.get("unverified_assertions")
+    if asserts is not None and not isinstance(asserts, list):
+        findings.append(E.Finding(
+            "V-39", E.SCHEMA_VERDICT_CAP_INVALID, "verdict_cap.unverified_assertions",
+            "`unverified_assertions` 必须是断言 id 数组（人工照它定点确认）",
+        ))
+        return
+
+
+# ------------------------------------------------------------------ 主入口
 
 RULES = [
     ("V-01", check_header),
@@ -348,6 +426,7 @@ RULES = [
     ("V-06", check_approved_required),
     ("V-05", check_credential),
     ("V-08", check_ref),
+    ("V-39", check_expectation_provenance),
 ]
 
 
@@ -371,5 +450,11 @@ def validate(doc: Any, registry: set[tuple[str, int]] | None = None) -> E.Result
     check_approved_required(doc, findings)
     check_credential(doc, findings)
     check_ref(doc, findings)
+    if findings:
+        return E.Result(False, findings)
+
+    # v1.1：溯源结构与 verdict_cap 形状。放在最后——前面的结构问题
+    # （缺字段、枚举非法）会让溯源判断本身失真，先报更精确的码。
+    check_expectation_provenance(doc, findings)
 
     return E.Result(not findings, findings)

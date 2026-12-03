@@ -695,10 +695,12 @@ CREATE TABLE IF NOT EXISTS qa_task_context_snapshots ( -- append-only task-start
   UNIQUE(session_id, version)
 );
 CREATE INDEX IF NOT EXISTS idx_qa_task_snapshots_project ON qa_task_context_snapshots(project_id, session_id, version DESC);
-CREATE TABLE IF NOT EXISTS qa_tasks (           -- 任务实体：env/范围/负责人/被测版本的落点（P2）
+CREATE TABLE IF NOT EXISTS qa_tasks (           -- 任务实体：env/范围/负责人/被测版本的落点（P2；P1 解耦）
   task_id        TEXT PRIMARY KEY,
-  project_id     TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
-  session_id     TEXT NOT NULL,                 -- 当前 1:1；未来一任务多会话时改为关联表
+  project_id     TEXT REFERENCES projects(project_id) ON DELETE CASCADE,  -- P1：可空；NULL = 全局/系统任务（不进项目即可建）
+  session_id     TEXT,                          -- 主会话（legacy 读路径）；N:1 完整关系在 qa_task_sessions
+  flow           TEXT NOT NULL DEFAULT 'full' CHECK(flow IN ('full','analysis_only')),
+                                                -- P1：工作流形态；analysis_only 不产 run（登记层硬挡），结论直出
   env            TEXT NOT NULL DEFAULT '',      -- '' = 未指定，不假装是某个环境
   title          TEXT NOT NULL DEFAULT '',
   status         TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('draft','active','blocked','done','archived')),
@@ -706,13 +708,20 @@ CREATE TABLE IF NOT EXISTS qa_tasks (           -- 任务实体：env/范围/负
   scope_json     TEXT NOT NULL DEFAULT '{}',    -- 范围：模块 / 需求点 / 环境白名单
   sut_version    TEXT,                          -- 被测系统版本；NULL = 未知，绝不写 ''
   context_snapshot_id TEXT,
-  origin         TEXT NOT NULL DEFAULT 'created' CHECK(origin IN ('created','backfill')),
+  origin         TEXT NOT NULL DEFAULT 'created' CHECK(origin IN ('created','backfill','assistant','environment')),
   created_at     TEXT NOT NULL,
   created_by     TEXT NOT NULL,
   updated_at     TEXT NOT NULL
 );
-CREATE UNIQUE INDEX IF NOT EXISTS idx_qa_tasks_session ON qa_tasks(session_id);
 CREATE INDEX IF NOT EXISTS idx_qa_tasks_project ON qa_tasks(project_id, status, updated_at DESC);
+CREATE TABLE IF NOT EXISTS qa_task_sessions (   -- P1：任务↔会话 N:1（一会话仍至多一任务）
+  task_id     TEXT NOT NULL REFERENCES qa_tasks(task_id) ON DELETE CASCADE,
+  session_id  TEXT NOT NULL,
+  attached_at TEXT NOT NULL,
+  attached_by TEXT NOT NULL,
+  PRIMARY KEY (task_id, session_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_task_sessions_session ON qa_task_sessions(session_id);
 CREATE TABLE IF NOT EXISTS qa_runs (            -- run 的索引：事实由工作区 manifest.json 定义（P2）
   run_id           TEXT NOT NULL,               -- run_id 只在项目内唯一（两个项目各有 run-1）
   task_id          TEXT NOT NULL REFERENCES qa_tasks(task_id) ON DELETE CASCADE,
@@ -940,6 +949,31 @@ CREATE TABLE IF NOT EXISTS qa_retests (         -- sealed retest batches; never 
   created_by         TEXT NOT NULL,
   UNIQUE(defect_id, run_id)
 );
+CREATE TABLE IF NOT EXISTS qa_capability_events (     -- P0-4 通知链：append-only 能力变更事件（发布方写，消费方拉）
+  event_id     TEXT PRIMARY KEY,                      -- cevt-<uuid>：拉取游标的排序键
+  event_type   TEXT NOT NULL,                         -- agent_config|skill|mcp_catalog|plugin|model|other
+  scope        TEXT NOT NULL CHECK(scope IN ('project','global')),
+  project_id   TEXT,                                  -- global 事件为 NULL
+  agent_id     TEXT,
+  capability_id TEXT NOT NULL,                        -- agent id / skill id / MCP server 名 / 插件名
+  version_from TEXT,
+  version_to   TEXT,
+  summary      TEXT NOT NULL,                         -- 变更摘要（人读；详情回原管理页看）
+  changed_by   TEXT NOT NULL,                         -- actor（human:<id>）
+  occurred_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_qa_capability_events_scope
+  ON qa_capability_events(project_id, event_type, occurred_at DESC);
+CREATE INDEX IF NOT EXISTS idx_qa_capability_events_time
+  ON qa_capability_events(occurred_at DESC);
+CREATE TABLE IF NOT EXISTS qa_capability_event_receipts ( -- P0-4：到达回执（谁在什么时候看到过这条事件）
+  event_id  TEXT NOT NULL REFERENCES qa_capability_events(event_id) ON DELETE CASCADE,
+  user_id   TEXT NOT NULL,
+  seen_at   TEXT NOT NULL,                             -- 首次到达时间（重复到达不覆盖）
+  PRIMARY KEY (event_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_qa_capability_receipts_user
+  ON qa_capability_event_receipts(user_id, seen_at DESC);
 CREATE TABLE IF NOT EXISTS qa_report_indexes (  -- immutable report evidence index revisions
   report_id           TEXT PRIMARY KEY,
   project_id          TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,

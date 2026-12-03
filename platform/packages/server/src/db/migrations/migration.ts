@@ -1,6 +1,8 @@
 import type { DatabaseSync } from "node:sqlite";
 
 interface MigrationBase {
+  /** Table rebuilds disable FK actions before BEGIN, then validate all references before commit. */
+  foreignKeysOff?: true;
   /**
    * Kebab-case, prefixed with the `yyyy-mm-dd-` date the step was introduced: the author date
    * of the commit that first carried it into `main`. It is the migration's IDENTITY: the

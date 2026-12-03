@@ -2082,6 +2082,9 @@ export class SessionApiRoutes {
       access,
       config: this.config,
       authState: this.authState,
+      // P0-4 通知链：配置写操作是能力变更发布点（落库 + SSE 广播）。
+      db: this.db,
+      channels: this.channels as ChannelHub,
     });
     this.vaultRoutes = vaultRoutes({ agentConfigService, manager, access });
     this.agentSessionsRoutes = agentSessionsRoutes(sessionsDeps);

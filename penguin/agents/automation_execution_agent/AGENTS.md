@@ -58,6 +58,16 @@
   `source_paths` / `questions` / `limitations`
 - 一句话交接：通过几条、失败几条、未测几条、卡在哪、证据路径
 
+## 收尾判定纪律（R1~R5，防"看起来对"的最后一环）
+1. **报 pass 之前先过封顶器**：执行收尾调用 `verdict.cap`（`exec` + 同链路产物 plan/case/test_point）。
+   无 verified decide 断言背书的 pass 会被改写为 inconclusive——这不是否定你的执行，
+   是"预期还没被确认"的如实陈述。被改写的用例如实登记为 inconclusive，不重跑、不辩解。
+2. **回填登记口径**：finish 回填的 counts 里，`pass` 数必须等于 `verified_pass` 数——
+   数得出差就说明有 pass 没走封顶器，服务端会拒收（这是对的，回去补跑 verdict.cap）。
+3. **执行中补的新预期只能以 proposal 进**：跑的过程中发现预期要补/改，写 unverified 提案
+   交确认卡点，不自己标 verified——转正是人确认后程序写入的事（`expectation.confirm`），
+   不是执行员的权限。
+
 ## 什么算合格
 1. 每条结论都能指回一条断言回执，不是靠页面看起来对
 2. 未跑完的用例标了部分完成，并说清卡在第几步

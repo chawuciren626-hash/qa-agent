@@ -42,13 +42,27 @@ export const DEFAULT_POOL_CAPACITY: Record<ResourcePool, number> = {
 };
 
 export type TaskStatus = (typeof TASK_STATUSES)[number];
+/**
+ * P1 flow：任务的工作流形态（V3 §6.1 / §八 阶段二）。
+ * 'full'：全流程，产 run（默认，存量任务回填即此值）；
+ * 'analysis_only'：只做分析、结论直出——不建 run；登记层用 assertRunAllowed 硬挡，
+ * 编排层负责让分析产物不走执行链。后续枚举（smoke_gate 等）P4 随编排改造扩展。
+ */
+export const TASK_FLOWS = ["full", "analysis_only"] as const;
+export type TaskFlow = (typeof TASK_FLOWS)[number];
 export type RunKind = (typeof RUN_KINDS)[number];
 export type ResourcePool = (typeof RESOURCE_POOLS)[number];
 
 export interface QaTask {
   taskId: string;
-  projectId: string;
-  sessionId: string;
+  /** P1：可空——NULL = 全局/系统任务（不挂项目，"不进项目即可建任务"）。 */
+  projectId: string | null;
+  /** P1：容器归属（派生，不落库）——system = 全局/系统容器（DEC-2），project = 产品容器。 */
+  container: "system" | "project";
+  /** 主会话（legacy 读路径）。N:1 的完整关系在 qa_task_sessions；无会话任务为 NULL。 */
+  sessionId: string | null;
+  /** P1：工作流形态——analysis_only 的任务在 run 登记层被硬挡（assertRunAllowed）。 */
+  flow: TaskFlow;
   env: string;
   title: string;
   status: TaskStatus;
@@ -153,10 +167,14 @@ export function readRunFacts(manifest: unknown): RunManifestFacts {
 }
 
 function mapTask(r: Record<string, unknown>): QaTask {
+  const flow = (TASK_FLOWS as readonly string[]).includes(r.flow as string) ? (r.flow as TaskFlow) : "full";
+  const projectId = (r.project_id as string | null) ?? null;
   return {
     taskId: r.task_id as string,
-    projectId: r.project_id as string,
-    sessionId: r.session_id as string,
+    projectId,
+    container: projectId === null ? "system" : "project",
+    sessionId: (r.session_id as string | null) ?? null,
+    flow,
     env: (r.env as string) ?? "",
     title: (r.title as string) ?? "",
     status: r.status as TaskStatus,
@@ -251,14 +269,29 @@ export interface RunComparison {
 export const DEFAULT_STALE_RUN_MS = 30 * 60 * 1000;
 
 export class QaTaskRunRegistry {
+  // P1：不用 TS 参数属性（constructor(private ...)）——验收测试以 strip-types 直连
+  // 本文件，参数属性是 strip-only 不支持的语法（transform-only）。显式字段 + 显式赋值，
+  // 语义完全一致，测试基建从此可以直接 import 这个服务（真源码测试，不是抄本）。
+  private readonly db: KnowledgeDb;
+  private readonly now: () => number;
+  private readonly id: () => string;
+  private readonly staleMs: number;
+  /** 池容量覆盖（B5）：缺省用 DEFAULT_POOL_CAPACITY；由调用方从 config/pool-capacity.json 装配。 */
+  private readonly poolCapacity: Record<ResourcePool, number>;
+
   constructor(
-    private readonly db: KnowledgeDb,
-    private readonly now: () => number = () => Date.now(),
-    private readonly id: () => string = () => randomUUID(),
-    private readonly staleMs: number = DEFAULT_STALE_RUN_MS,
-    /** 池容量覆盖（B5）：缺省用 DEFAULT_POOL_CAPACITY；由调用方从 config/pool-capacity.json 装配。 */
-    private readonly poolCapacity: Record<ResourcePool, number> = { ...DEFAULT_POOL_CAPACITY },
-  ) {}
+    db: KnowledgeDb,
+    now: () => number = () => Date.now(),
+    id: () => string = () => randomUUID(),
+    staleMs: number = DEFAULT_STALE_RUN_MS,
+    poolCapacity: Record<ResourcePool, number> = { ...DEFAULT_POOL_CAPACITY },
+  ) {
+    this.db = db;
+    this.now = now;
+    this.id = id;
+    this.staleMs = staleMs;
+    this.poolCapacity = poolCapacity;
+  }
 
   /** 池容量：本 registry 生效值（覆盖值经 loadPoolCapacity 装配，非法项已回退默认）。 */
   poolCapacityFor(pool: ResourcePool): number {
@@ -292,20 +325,21 @@ export class QaTaskRunRegistry {
    * 读路径（报告发布、结果登记）顺手调一次 ensureTask 不该改掉它们。
    */
   ensureTask(input: {
-    projectId: string;
+    projectId: string | null;
     sessionId: string;
     userId: string;
     title?: string;
     env?: string;
+    flow?: TaskFlow;
   }): QaTask {
     const existing = this.task(input.projectId, input.sessionId);
     if (existing) return existing;
-    // 这个会话已经挂在别的项目下：那是数据错，不是并发，不能静默造出第二条。
+    // 这个会话已经挂在别的任务下：那是数据错，不是并发，不能静默造出第二条。
     const taken = this.db
-      .prepare("SELECT project_id FROM qa_tasks WHERE session_id = ?")
-      .get(input.sessionId) as { project_id: string } | undefined;
+      .prepare("SELECT task_id, project_id FROM qa_tasks WHERE session_id = ? OR task_id IN (SELECT task_id FROM qa_task_sessions WHERE session_id = ?)")
+      .get(input.sessionId, input.sessionId) as { task_id: string; project_id: string | null } | undefined;
     if (taken) {
-      throw new Error(`session ${input.sessionId} already belongs to project ${taken.project_id}`);
+      throw new Error(`session ${input.sessionId} already belongs to task ${taken.task_id}`);
     }
     const now = this.at();
     const taskId = `task_${this.id().replace(/-/g, "").slice(0, 20)}`;
@@ -313,26 +347,28 @@ export class QaTaskRunRegistry {
       this.db
         .prepare(
           `INSERT INTO qa_tasks
-             (task_id, project_id, session_id, env, title, status, owner_user_id, scope_json,
+             (task_id, project_id, session_id, flow, env, title, status, owner_user_id, scope_json,
               sut_version, context_snapshot_id, origin, created_at, created_by, updated_at)
-           VALUES (?,?,?,?,?,'active',?,'{}',NULL,NULL,'created',?,?,?)`,
+           VALUES (?,?,?,?,?,?,'active',?,'{}',NULL,NULL,'created',?,?,?)`,
         )
-        .run(taskId, input.projectId, input.sessionId, input.env ?? "", input.title ?? "", input.userId, now, input.userId, now);
+        .run(taskId, input.projectId, input.sessionId, input.flow ?? "full", input.env ?? "", input.title ?? "", input.userId, now, input.userId, now);
     } catch (error) {
       // 并发下另一个请求刚建好同一个会话的任务：读回它，不算错误。
       const raced = this.task(input.projectId, input.sessionId);
       if (raced) return raced;
       throw error;
     }
+    this.db.prepare("INSERT INTO qa_task_sessions (task_id, session_id, attached_at, attached_by) VALUES (?,?,?,?)").run(taskId, input.sessionId, now, input.userId);
     const created = this.task(input.projectId, input.sessionId);
     if (!created) throw new Error("qa_tasks insert did not read back");
     return created;
   }
 
-  task(projectId: string, sessionId: string): QaTask | null {
-    const row = this.db
-      .prepare("SELECT * FROM qa_tasks WHERE project_id = ? AND session_id = ?")
-      .get(projectId, sessionId);
+  /** NULL 项目 = 全局任务（IS NULL 精确匹配——`project_id = NULL` 永远不成立，SQLite 不撒谎也不兜底）。 */
+  task(projectId: string | null, sessionId: string): QaTask | null {
+    const row = projectId === null
+      ? this.db.prepare("SELECT * FROM qa_tasks WHERE project_id IS NULL AND (session_id = ? OR task_id IN (SELECT task_id FROM qa_task_sessions WHERE session_id = ?))").get(sessionId, sessionId)
+      : this.db.prepare("SELECT * FROM qa_tasks WHERE project_id = ? AND (session_id = ? OR task_id IN (SELECT task_id FROM qa_task_sessions WHERE session_id = ?))").get(projectId, sessionId, sessionId);
     return row ? mapTask(row as Record<string, unknown>) : null;
   }
 
@@ -341,8 +377,15 @@ export class QaTaskRunRegistry {
     return row ? mapTask(row as Record<string, unknown>) : null;
   }
 
-  listTasks(projectId: string, filter: { status?: TaskStatus; limit?: number } = {}): QaTask[] {
+  /** projectId 传 null = 全局清单（跨项目 + 系统任务）——P1 "不进项目看任务"。 */
+  listTasks(projectId: string | null, filter: { status?: TaskStatus; limit?: number } = {}): QaTask[] {
     const limit = Math.min(Math.max(filter.limit ?? 50, 1), 200);
+    if (projectId === null) {
+      const rows = filter.status
+        ? this.db.prepare("SELECT * FROM qa_tasks WHERE status = ? ORDER BY updated_at DESC LIMIT ?").all(filter.status, limit)
+        : this.db.prepare("SELECT * FROM qa_tasks ORDER BY updated_at DESC LIMIT ?").all(limit);
+      return (rows as Record<string, unknown>[]).map(mapTask);
+    }
     const rows = filter.status
       ? this.db
           .prepare("SELECT * FROM qa_tasks WHERE project_id = ? AND status = ? ORDER BY updated_at DESC LIMIT ?")
@@ -353,17 +396,66 @@ export class QaTaskRunRegistry {
     return (rows as Record<string, unknown>[]).map(mapTask);
   }
 
+  /** 全局任务清单（P1）：不进项目即可看任务，按 flow / 状态 / 负责人过滤。 */
+  listGlobalTasks(filter: { flow?: TaskFlow; status?: TaskStatus; ownerUserId?: string; limit?: number; visibleTo?: { userId: string; projectIds: string[] } } = {}): QaTask[] {
+    const limit = Math.min(Math.max(filter.limit ?? 50, 1), 200);
+    const where: string[] = [];
+    const params: unknown[] = [];
+    if (filter.visibleTo) {
+      const { userId, projectIds } = filter.visibleTo;
+      const projectClause = projectIds.length ? `project_id IN (${projectIds.map(() => "?").join(",")})` : "0";
+      where.push(`((project_id IS NULL AND (owner_user_id = ? OR created_by = ?)) OR (${projectClause}))`);
+      params.push(userId, userId, ...projectIds);
+    }
+    if (filter.flow !== undefined) { where.push("flow = ?"); params.push(filter.flow); }
+    if (filter.status !== undefined) { where.push("status = ?"); params.push(filter.status); }
+    if (filter.ownerUserId !== undefined) { where.push("owner_user_id = ?"); params.push(filter.ownerUserId); }
+    const sql = `SELECT * FROM qa_tasks ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY updated_at DESC LIMIT ?`;
+    params.push(limit);
+    return (this.db.prepare(sql).all(...params) as Record<string, unknown>[]).map(mapTask);
+  }
+
+  /**
+   * P1 独立建任务：不依赖会话（"不进项目即可建任务"）——任务先存在，会话后挂
+   * （attachSession，N:1）。projectId 为 null 即系统/全局任务；给了项目就要求
+   * 调用方已过项目访问校验（路由层职责，这里只落库）。
+   */
+  createTask(input: {
+    projectId: string | null;
+    title: string;
+    flow?: TaskFlow;
+    env?: string;
+    scope?: Record<string, unknown>;
+    userId: string;
+  }): QaTask {
+    const now = this.at();
+    const taskId = `task_${this.id().replace(/-/g, "").slice(0, 20)}`;
+    this.db
+      .prepare(
+        `INSERT INTO qa_tasks
+           (task_id, project_id, session_id, flow, env, title, status, owner_user_id, scope_json,
+            sut_version, context_snapshot_id, origin, created_at, created_by, updated_at)
+         VALUES (?,?,NULL,?,?,?,'active',?,?,NULL,NULL,'created',?,?,?)`,
+      )
+      .run(taskId, input.projectId, input.flow ?? "full", input.env ?? "", input.title, input.userId,
+           JSON.stringify(input.scope ?? {}), now, input.userId, now);
+    const created = this.taskById(taskId);
+    if (!created) throw new Error("qa_tasks insert did not read back");
+    return created;
+  }
+
   /**
    * 只改显式传进来的字段。`env` 传空串是有意义的（表示"未指定环境"），与"没传"要区分开，
    * 所以用 `!== undefined` 判断而不是真值判断。
    */
   updateTask(
-    projectId: string,
+    projectId: string | null,
     sessionId: string,
     patch: {
       env?: string;
       title?: string;
       status?: TaskStatus;
+      flow?: TaskFlow;
       ownerUserId?: string | null;
       scope?: Record<string, unknown>;
       sutVersion?: string | null;
@@ -378,6 +470,7 @@ export class QaTaskRunRegistry {
     if (patch.env !== undefined) { sets.push("env = ?"); params.push(patch.env); }
     if (patch.title !== undefined) { sets.push("title = ?"); params.push(patch.title); }
     if (patch.status !== undefined) { sets.push("status = ?"); params.push(patch.status); }
+    if (patch.flow !== undefined) { sets.push("flow = ?"); params.push(patch.flow); }
     if (patch.ownerUserId !== undefined) { sets.push("owner_user_id = ?"); params.push(patch.ownerUserId); }
     if (patch.scope !== undefined) { sets.push("scope_json = ?"); params.push(JSON.stringify(patch.scope)); }
     // sut_version 允许显式置 NULL（"这一版不知道"），不能退化成空串。
@@ -385,16 +478,176 @@ export class QaTaskRunRegistry {
     if (patch.contextSnapshotId !== undefined) { sets.push("context_snapshot_id = ?"); params.push(patch.contextSnapshotId); }
     if (!sets.length) return current;
     sets.push("updated_at = ?");
-    params.push(this.at(), projectId, sessionId);
-    this.db
-      .prepare(`UPDATE qa_tasks SET ${sets.join(", ")} WHERE project_id = ? AND session_id = ?`)
-      .run(...params);
+    params.push(this.at());
+    params.push(current.taskId);
+    this.db.prepare(`UPDATE qa_tasks SET ${sets.join(", ")} WHERE task_id = ?`).run(...params);
     const next = this.task(projectId, sessionId);
     if (!next) throw new Error("task vanished after update");
     return next;
   }
 
+  /**
+   * P1：按任务 ID 更新（全局任务路由的写路径）。独立建的任务没有会话，只能按 ID 定位；
+   * 项目内会话任务的既有路径（updateTask）不受影响。flow 是行为契约：analysis_only
+   * 写进去的那一刻起，这个任务就不再产 run（登记层 assertRunAllowed 硬挡）。
+   */
+  updateTaskById(
+    taskId: string,
+    patch: {
+      env?: string;
+      title?: string;
+      status?: TaskStatus;
+      flow?: TaskFlow;
+      ownerUserId?: string | null;
+      scope?: Record<string, unknown>;
+      sutVersion?: string | null;
+    },
+    userId: string,
+  ): QaTask {
+    const current = this.taskById(taskId);
+    if (!current) throw new Error("task not found");
+    const sets: string[] = [];
+    const params: unknown[] = [];
+    if (patch.env !== undefined) { sets.push("env = ?"); params.push(patch.env); }
+    if (patch.title !== undefined) { sets.push("title = ?"); params.push(patch.title); }
+    if (patch.status !== undefined) { sets.push("status = ?"); params.push(patch.status); }
+    if (patch.flow !== undefined) { sets.push("flow = ?"); params.push(patch.flow); }
+    if (patch.ownerUserId !== undefined) { sets.push("owner_user_id = ?"); params.push(patch.ownerUserId); }
+    if (patch.scope !== undefined) { sets.push("scope_json = ?"); params.push(JSON.stringify(patch.scope)); }
+    if (patch.sutVersion !== undefined) { sets.push("sut_version = ?"); params.push(patch.sutVersion); }
+    if (!sets.length) return current;
+    sets.push("updated_at = ?");
+    params.push(this.at(), taskId);
+    this.db.prepare(`UPDATE qa_tasks SET ${sets.join(", ")} WHERE task_id = ?`).run(...params);
+    const next = this.taskById(taskId);
+    if (!next) throw new Error("task vanished after update");
+    return next;
+  }
+
+  // ------------------------------------------------- 任务↔会话 N:1（P1）
+
+  /**
+   * 给任务挂会话。三条业务口径不变：
+   * 1. 一个会话至多属于一个任务（legacy session_id 列与关联表一起查，两代口径都守）；
+   * 2. 会话必须真实存在（sessions 表）；
+   * 3. 项目任务只能挂本项目的会话；全局任务（project_id NULL）挂任意会话——挂上后
+   *    会话的项目归属不因此改写（会话行是上游模型的事实，这里只建任务侧关联）。
+   */
+  attachSession(taskId: string, sessionId: string, userId: string): { sessions: string[]; attached: boolean } {
+    const task = this.taskById(taskId);
+    if (!task) throw new Error("task not found");
+    const sess = this.db.prepare("SELECT project_id FROM sessions WHERE session_id = ?").get(sessionId) as
+      | { project_id: string }
+      | undefined;
+    if (!sess) throw new Error(`session ${sessionId} does not exist`);
+    if (task.projectId !== null && sess.project_id !== task.projectId) {
+      throw new Error(`session ${sessionId} belongs to project ${sess.project_id}, task belongs to ${task.projectId}`);
+    }
+    const legacy = this.db.prepare("SELECT task_id FROM qa_tasks WHERE session_id = ?").get(sessionId) as
+      | { task_id: string }
+      | undefined;
+    if (legacy && legacy.task_id !== taskId) {
+      throw new Error(`session ${sessionId} already belongs to task ${legacy.task_id}`);
+    }
+    const linked = this.db
+      .prepare("SELECT task_id FROM qa_task_sessions WHERE session_id = ? AND task_id != ?")
+      .get(sessionId, taskId) as { task_id: string } | undefined;
+    if (linked) throw new Error(`session ${sessionId} already belongs to task ${linked.task_id}`);
+    const existed = this.db
+      .prepare("SELECT 1 AS ok FROM qa_task_sessions WHERE task_id = ? AND session_id = ?")
+      .get(taskId, sessionId) as { ok?: number } | undefined;
+    this.db
+      .prepare("INSERT OR IGNORE INTO qa_task_sessions (task_id, session_id, attached_at, attached_by) VALUES (?,?,?,?)")
+      .run(taskId, sessionId, this.at(), userId);
+    return { attached: !existed, sessions: this.listTaskSessions(taskId) };
+  }
+
+  detachSession(taskId: string, sessionId: string, userId: string): { sessions: string[] } {
+    this.taskById(taskId) ?? (() => { throw new Error("task not found"); })();
+    this.tx(() => {
+      this.db.prepare("DELETE FROM qa_task_sessions WHERE task_id = ? AND session_id = ?").run(taskId, sessionId);
+      this.db.prepare("UPDATE qa_tasks SET session_id = NULL, updated_at = ? WHERE task_id = ? AND session_id = ?").run(this.at(), taskId, sessionId);
+    });
+    return { sessions: this.listTaskSessions(taskId) };
+  }
+
+  listTaskSessions(taskId: string): string[] {
+    return (
+      this.db
+        .prepare("SELECT session_id FROM qa_task_sessions WHERE task_id = ? ORDER BY attached_at ASC")
+        .all(taskId) as { session_id: string }[]
+    ).map((r) => r.session_id);
+  }
+
+  /**
+   * P1：任务落项目（全局 → 项目，单向）。全局任务先存在、后归属——这是它唯一的归属写法；
+   * 项目任务之间不迁移（跨项目引用走 scope_json，不挪任务本身）。
+   *
+   * 硬约束：已挂的会话必须全部属于目标项目——任务落进 P 之后，project 任务挂非 P 会话
+   * 的口径（attachSession 校验）不能被这一次写操作打破。有归属冲突就整单拒绝，让调用方
+   * 先处理会话（detach 或重挂），不做"部分成功"的半吊子迁移。
+   */
+  assignProject(taskId: string, projectId: string, userId: string): QaTask {
+    const task = this.taskById(taskId);
+    if (!task) throw new Error("task not found");
+    if (task.projectId !== null) {
+      const err = new Error(`task_already_assigned: task ${taskId} 已归属项目 ${task.projectId}；落项目是单向操作（全局→项目）`) as Error & { code?: string };
+      err.code = "task_already_assigned";
+      throw err;
+    }
+    const exists = this.db.prepare("SELECT 1 AS ok FROM projects WHERE project_id = ?").get(projectId) as { ok?: number } | undefined;
+    if (!exists) {
+      const err = new Error(`project_not_found: 项目 ${projectId} 不存在`) as Error & { code?: string };
+      err.code = "project_not_found";
+      throw err;
+    }
+    const sessions = this.listTaskSessions(taskId);
+    if (sessions.length) {
+      const placeholders = sessions.map(() => "?").join(",");
+      const rows = this.db
+        .prepare(`SELECT DISTINCT project_id FROM sessions WHERE session_id IN (${placeholders})`)
+        .all(...sessions) as { project_id: string }[];
+      const foreign = rows.filter((r) => r.project_id !== projectId);
+      if (foreign.length) {
+        const err = new Error(`project_mismatch: 任务挂着归属其他项目的会话（${foreign.map((f) => f.project_id).join(", ")}）；先 detach 或重挂，再落项目`) as Error & { code?: string };
+        err.code = "project_mismatch";
+        throw err;
+      }
+    }
+    this.db
+      .prepare("UPDATE qa_tasks SET project_id = ?, updated_at = ? WHERE task_id = ? AND project_id IS NULL")
+      .run(projectId, this.at(), taskId);
+    const next = this.taskById(taskId);
+    if (!next || next.projectId !== projectId) throw new Error("task vanished or raced during assign");
+    return next;
+  }
+
   // ------------------------------------------------------------------- runs
+
+  /**
+   * P1 flow 闸门：analysis_only 的任务不产 run——分析结论直出（编排层职责），
+   * 登记层把漏网的 run 硬挡在门口。三个 run 登记入口（观察登记/计划登记/启动登记）
+   * 都过这一关；错误带 code=flow_analysis_only 供路由翻译成 409。
+   */
+  private assertRunAllowed(task: QaTask): void {
+    if (task.flow === "analysis_only") {
+      const err = new Error(
+        `flow_analysis_only: task ${task.taskId} 是分析型任务（flow=analysis_only），不产生 run；结论与分析产物直出`,
+      ) as Error & { code?: string };
+      err.code = "flow_analysis_only";
+      throw err;
+    }
+    // run 是项目作用域的产物（run_id 项目内唯一，qa_runs.project_id NOT NULL）：
+    // 全局任务（未挂项目）即使 flow=full 也产不了 run——先把任务落进项目再执行。
+    // 这不是限制是口径：执行要占资源池/写项目工作区，"属于谁"必须在场。
+    if (task.projectId === null) {
+      const err = new Error(
+        `task_project_required: task ${task.taskId} 是全局任务（未挂项目），run 以项目为作用域；把任务落进项目（或建项目任务）后再执行`,
+      ) as Error & { code?: string };
+      err.code = "task_project_required";
+      throw err;
+    }
+  }
 
   /**
    * 登记一次运行。事实全部来自已校验的 manifest（`facts`）+ 调用现场。
@@ -419,6 +672,7 @@ export class QaTaskRunRegistry {
     if (!input.facts.runId) throw new Error("run manifest carries no run_id");
     return this.tx(() => {
       const task = this.ensureTask({ projectId: input.projectId, sessionId: input.sessionId, userId: input.userId });
+      this.assertRunAllowed(task);
       const env = input.env ?? task.env;
       const now = this.at();
       const existing = this.run(input.projectId, input.facts.runId);
@@ -552,6 +806,7 @@ export class QaTaskRunRegistry {
         env: input.env,
         title: input.title,
       });
+      this.assertRunAllowed(task);
       const now = this.at();
       // run_id 格式与 RUN_ID 口径一致；时间戳命名与 create-run.mjs 的缺省生成同形，
       // 两边谁先产生都认得出是同一次运行。
@@ -632,6 +887,7 @@ export class QaTaskRunRegistry {
         userId: input.userId,
         title: input.title,
       });
+      this.assertRunAllowed(task);
       const next = this.db
         .prepare("SELECT COALESCE(MAX(run_index), 0) + 1 AS n FROM qa_runs WHERE task_id = ?")
         .get(task.taskId) as { n: number };

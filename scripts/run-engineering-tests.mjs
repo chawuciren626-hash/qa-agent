@@ -14,7 +14,7 @@ export function prepareTestWorkspace(engine) {
   const base=realpathSync(mkdtempSync(resolve(parent,'qa-engineering-')));
   const root=resolve(base,'engine');mkdirSync(root);
   // Copy source, never copy business output, credentials, or the installed application's data.
-  const directories=['scripts','schemas','skills','penguin','acceptance','benchmarks','tests/acceptance','tests/golden','.github','docs','aitestharness-tools','platform/packages/server/src','platform/plugins/goal/hooks'];
+  const directories=['scripts','schemas','skills','penguin','acceptance','benchmarks','tests/acceptance','tests/golden','.github','docs','aitestharness-tools','aitestharness-ir','platform/packages/server/src','platform/plugins/goal/hooks'];
   for(const name of directories) cpSync(resolve(engine,name),resolve(root,name),{recursive:true,filter:path=>{
     if(lstatSync(path).isSymbolicLink()) throw new Error('Test source may not contain links');
     return !path.split(/[\\/]/).includes('__pycache__');
@@ -98,7 +98,9 @@ export async function runEngineeringTests(engine,args) {
     const stderr=createWriteStream(resolve(report,'stderr.log'));
     let logError;
     const logs=[tap,stderr].map(stream=>new Promise(done=>{stream.once('finish',done);stream.on('error',error=>{logError=error;done();});}));
-    const child=spawn(process.execPath,['--test',...(selection.coverage?['--experimental-test-coverage']:[]),'--test-concurrency=2','--test-reporter=tap','--test-reporter-destination=stdout','--test-reporter=junit',`--test-reporter-destination=${resolve(report,'results.xml')}`,...selection.files],{cwd:sandbox.root,env:sandbox.env,stdio:['ignore','pipe','pipe'],windowsHide:true});
+    // --experimental-strip-types（Node ≥22.6，新版本为 no-op）：验收测试可以直接
+    // import platform TS 源码（如 qa-capability-events.ts 服务），不再"测的是抄本"。
+    const child=spawn(process.execPath,['--test','--experimental-strip-types',...(selection.coverage?['--experimental-test-coverage']:[]),'--test-concurrency=2','--test-reporter=tap','--test-reporter-destination=stdout','--test-reporter=junit',`--test-reporter-destination=${resolve(report,'results.xml')}`,...selection.files],{cwd:sandbox.root,env:sandbox.env,stdio:['ignore','pipe','pipe'],windowsHide:true});
     child.stdout.on('data',data=>{process.stdout.write(data);tap.write(data);});
     child.stderr.on('data',data=>{process.stderr.write(data);stderr.write(data);});
     try { summary.exit_code=await new Promise((done,reject)=>{child.once('error',reject);child.once('close',(code)=>done(code ?? 1));}); }

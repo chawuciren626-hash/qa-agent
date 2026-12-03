@@ -26,12 +26,23 @@ ENUMS: dict[str, list[str]] = {
         "performance", "security", "data_consistency", "usability",
     ],
     "driver_kind": ["web", "api", "native", "miniprogram", "db"],
+    # 所属端（重构方案 §4：设计产物带端标签，end 向后兼容扩展）。
+    # 空串=未指定：v1.0 产物没有该字段，旧数据不得因缺省被拒。
+    "end": ["web", "web_admin", "app", "miniprogram", "desktop", "api", ""],
     "control_type": [
         "input_text", "input_number", "input_date", "select", "radio", "checkbox",
         "button", "link", "table", "upload", "rich_text", "iframe", "canvas", "map",
     ],
     # 执行
     "verdict": ["pass", "fail", "flaky", "skipped", "inconclusive"],
+    # v1.1 预期溯源（§6.4 / 附录 C）
+    # 四类的差别是"凭什么可信"，不是"谁写的"：
+    # doc=原文可查，human=人签过，derived=从别的规则推出来的，model=模型猜的。
+    "expect_source_type": ["doc", "human", "derived", "model"],
+    # drifted 不是"改对了"，是"改的次数太多"——它按 unverified 处理（R5）
+    "expect_state": ["verified", "unverified", "drifted"],
+    # 判定上限只有两档：能判 pass，或只能到 inconclusive。没有"上限是 fail"这种东西。
+    "verdict_ceiling": ["pass", "inconclusive"],
     "step_status": ["pass", "fail", "skipped", "blocked"],
     "inconclusive_kind": [
         "env_unreachable", "precondition_unmet", "session_failed",
@@ -89,6 +100,11 @@ _STEP_STATUS = re.compile(r"^steps\[\d+\]\.status$")
 _STEP_DRIVER = re.compile(r"^steps\[\d+\]\.driver$")
 _STEP_ACTION = re.compile(r"^steps\[\d+\]\.action$")
 _VERIF_DRIVER = re.compile(r"^verification\.(primary|secondary\[\d+\])$")
+#: v1.1：预期溯源的路径很固定，用正则而不是按字段名匹配——
+#: `source.type` 在别处可能指需求来源（prd/openapi/...），混用一份枚举会误判。
+_EXPECT_SOURCE_TYPE = re.compile(r"^expected\[\d+\]\.source\.type$")
+_EXPECT_STATE = re.compile(r"^expected\[\d+\]\.state$")
+_VERDICT_CEILING = re.compile(r"^verdict_cap\.ceiling$")
 
 
 def enum_for_path(path: str) -> str | None:
@@ -111,6 +127,8 @@ def enum_for_path(path: str) -> str | None:
         return "requirement_kind"
     if path == "dimension":
         return "dimension"
+    if path == "end":
+        return "end"
     if path == "lifecycle":
         return "lifecycle"
     if path == "severity":
@@ -137,4 +155,11 @@ def enum_for_path(path: str) -> str | None:
         return "driver_kind"
     if path == "primary_driver":
         return "driver_kind"
+    # v1.1 预期溯源
+    if _EXPECT_SOURCE_TYPE.match(path):
+        return "expect_source_type"
+    if _EXPECT_STATE.match(path):
+        return "expect_state"
+    if _VERDICT_CEILING.match(path):
+        return "verdict_ceiling"
     return None

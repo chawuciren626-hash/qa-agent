@@ -41,6 +41,44 @@ export interface AgentConfigRouteDeps {
   /** The data root, for the Agent's vault the mcp-test probe fills an entry's references from. */
   config: Pick<ServerConfig, "root">;
   authState: AuthRuntimeState;
+  /**
+   * P0-4 通知链：能力变更事件落库（append-only）+ SSE 推送的出口。
+   * 写操作（PUT/reset/kernel-update）是发布点——改了配置必须让用户端知道。
+   */
+  db?: Pick<DatabaseSync, "prepare">;
+  channels?: Pick<ChannelHub, "broadcast" | "get">;
+}
+
+import type { DatabaseSync } from "node:sqlite";
+import type { ChannelHub } from "../../runtime/channel.js";
+import { recordCapabilityEvent, publishCapabilityEvent } from "../../services/qa-capability-events.js";
+
+/** 发布点 helper：落库 + 推送。推送失败不影响落库（broadcast 本来就只达在线者）。 */
+function announceCapabilityChange(
+  deps: AgentConfigRouteDeps,
+  projectId: string,
+  agentId: string,
+  changedBy: string,
+  summary: string,
+  versionTo?: string | null,
+): void {
+  if (!deps.db || !deps.channels) return;
+  try {
+    const row = recordCapabilityEvent(deps.db, {
+      eventType: "agent_config",
+      scope: "project",
+      projectId,
+      agentId,
+      capabilityId: agentId,
+      versionTo: versionTo ?? null,
+      summary,
+      changedBy,
+    });
+    publishCapabilityEvent(deps.channels, row, deps.db);
+  } catch {
+    // 通知链是旁路不是闸门：事件写不进（极端情况：旧库未迁移）也不拦配置保存本身。
+    // 拉取接口在迁移完成后自然可用。
+  }
 }
 
 /** Ceiling on a single mcp-test probe's connect budget (an entry may configure minutes). */
@@ -104,6 +142,13 @@ export function agentConfigRoutes(deps: AgentConfigRouteDeps): Hono<AppEnv> {
     if (req.config?.hooks !== undefined) {
       deps.manager.invalidateAgentRuntimes(projectId, agentId);
     }
+    // P0-4 发布点：配置变更必须可感知（落库 + SSE；离线者经拉取补齐）。
+    const changedFields = [
+      ...(agentsMd !== undefined ? ["agentsMd"] : []),
+      ...(req.config !== undefined ? ["config"] : []),
+    ].join("+") || "config";
+    announceCapabilityChange(deps, projectId, agentId, c.var.user.userId,
+      `Agent ${agentId} 配置已更新（${changedFields}）`, null);
     const view = await deps.agentConfigService.getConfig(projectId, agentId);
     return c.json({
       ...view,
@@ -209,6 +254,10 @@ export function agentConfigRoutes(deps: AgentConfigRouteDeps): Hono<AppEnv> {
     const agentId = requireValidId(c, "agentId");
     deps.access.requireProjectAccess(c.var.user.userId, projectId);
     const result = await deps.agentConfigService.kernelUpdate(projectId, agentId);
+    // P0-4 发布点：内核默认代际合并也是配置变更。
+    announceCapabilityChange(deps, projectId, agentId, c.var.user.userId,
+      `Agent ${agentId} 已合并内核默认配置（${result.advanced.length} 项推进 / ${result.kept.length} 项保留）`,
+      result.kernelVersion);
     return c.json(result satisfies AgentKernelUpdateResponse);
   });
 
@@ -224,6 +273,9 @@ export function agentConfigRoutes(deps: AgentConfigRouteDeps): Hono<AppEnv> {
     // runtimes are rebuilt for the same reason a switch write rebuilds them (see the PUT
     // above).
     deps.manager.invalidateAgentRuntimes(projectId, agentId);
+    // P0-4 发布点：重置为默认是影响面最大的配置变更，必须全员可见。
+    announceCapabilityChange(deps, projectId, agentId, c.var.user.userId,
+      `Agent ${agentId} 配置已重置为当前默认（自定义项被覆盖）`);
     const view = await deps.agentConfigService.getConfig(projectId, agentId);
     return c.json({
       ...view,

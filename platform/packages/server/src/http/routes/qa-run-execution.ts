@@ -37,6 +37,10 @@ import { loadPoolCapacity } from "../../services/pool-capacity.js";
 import type { AgentsRouteDeps } from "./agents.js";
 import { readRunTrace } from "../../services/qa-run-trace.js";
 import { runHealthSummary } from "../../services/qa-run-health.js";
+import { reconcileProjectDefects, reconcileProjectDefectsReadonly, type DefectReconcileSummary } from "../../services/qa-defect-reconcile.js";
+import {
+  capabilityEventReceiptSummary, listCapabilityEvents, markCapabilityEventReceived,
+} from "../../services/qa-capability-events.js";
 
 const RUN_ID = /^run-[A-Za-z0-9-]+$/;
 const SESSION_ID = /^[A-Za-z0-9_-]+$/;
@@ -194,6 +198,34 @@ export function registerQaRunExecutionRoutes(app: Hono<AppEnv>, deps: AgentsRout
         if (!Number.isFinite(n) || n < 0) throw new HttpError(400, "invalid_run", "统计值必须是非负数。");
         counts[key] = n;
       }
+      /*
+       * R1~R5 收口（P0-1）：报了 pass 统计，必须同时报背书数。
+       *
+       * `counts.pass` 是"引擎报 pass 的用例数"，`counts.verified_pass` 是其中
+       * "至少一条 decide 断言有 verified 预期背书"的数量（执行侧用 verdict.cap
+       * 工具封顶后，未背书的 pass 已改写为 inconclusive，所以两者应相等）。
+       *
+       * 只校验"报了 pass"的调用方：历史调用不传 counts，契约不破坏（渐进收紧）。
+       * 拒绝而不是改写：服务端看不到断言链，改写等于替执行器编结论；
+       * 拒绝并指路（先跑 verdict.cap），错误能被修好而不是被藏起来。
+       */
+      if (counts.pass !== undefined) {
+        const verified = counts.verified_pass;
+        if (verified === undefined) {
+          throw new HttpError(
+            400,
+            "pass_unverified",
+            "统计含 pass 时必须同时提供 verified_pass（经 verdict.cap 封顶校验的 pass 数）；未背书的 pass 上限是 inconclusive（R1~R5）。",
+          );
+        }
+        if (Number(verified) < Number(counts.pass)) {
+          throw new HttpError(
+            409,
+            "pass_unverified",
+            `verified_pass(${verified}) < pass(${counts.pass})：有 ${counts.pass - verified} 个 pass 未经过 verified 断言背书，先在执行侧跑 verdict.cap 封顶再回填。`,
+          );
+        }
+      }
     }
     const normalized: RunManifestFacts = {
       runId,
@@ -215,7 +247,21 @@ export function registerQaRunExecutionRoutes(app: Hono<AppEnv>, deps: AgentsRout
       // 结束即归还：不归还的话，下一个 run 要等到 TTL 到期才能用这台设备，而"刚跑完一个"
       // 恰恰是最常见的连续调用场景。中断的不走这里——执行器崩了不会调它，租约交给 TTL 兜底。
       releaseLeaseOf(projectId, run);
-      return c.json({ run });
+      /*
+       * P0-3：run 收尾自动对账（缺陷双账本）。
+       *
+       * 对账是审计旁路不是闸门：失败/引擎未启用都不拦收尾，run 结论照常返回，
+       * 对账结果作为附加段带出（ok=false 时带原因）。自动模式无 mapping——
+       * findings 全部是"待人工处理"清单，不自动建缺陷（自动建=替人拍板）。
+       */
+      let defectReconcile: DefectReconcileSummary | null = null;
+      if (qaEnabled) {
+        const sessions = (deps.db.prepare("SELECT session_id, workspace FROM sessions WHERE project_id = ?")
+          .all(projectId) as { session_id: string; workspace: string }[])
+          .map((row) => ({ sessionId: row.session_id, workspace: row.workspace }));
+        defectReconcile = reconcileProjectDefects(deps.db as unknown as DatabaseSync, projectId, sessions);
+      }
+      return c.json({ run, ...(defectReconcile ? { defectReconcile } : {}) });
     } catch (error) {
       const message = String((error as Error).message);
       if (message.includes("not running")) {
@@ -265,5 +311,79 @@ export function registerQaRunExecutionRoutes(app: Hono<AppEnv>, deps: AgentsRout
     // 与 trace 路由同一纪律：登记行不在且 run 目录没有痕迹 → 这个 run 不存在。
     if (!registered && !readRunTrace(workspace, runId).present) throw new HttpError(404, "run_not_found", "运行记录不存在。");
     return c.json(runHealthSummary({ db: deps.db as unknown as DatabaseSync, engineRoot: (process.env.AITEST_ENGINE_ROOT ?? "").trim(), workspace }, sessionId, runId));
+  });
+
+  /**
+   * P0-3：项目级缺陷对账（手动 / 每日定时的服务端入口）。
+   *
+   * 与 run 收尾内嵌对账同一份实现（qa-defect-reconcile → 引擎根 scripts/reconcile-defect-ledgers.mjs）。
+   * `write=1`（默认）：对账报告落各 run 工作区 defects/reconcile-report.json；
+   * `write=0`：只读清单（管理端/定时任务只要 findings 时用）。
+   * findings 是"待人工处理"清单——read-only 对账不建缺陷、不改账本。
+   */
+  app.post("/qa/projects/:projectId/defects/reconcile", async (c) => {
+    const { projectId } = scope(c);
+    if (!qaEnabled) throw new HttpError(503, "qa_disabled", "AITestHarness 集成未启用。");
+    const body = await readJson(c).catch(() => ({}) as Record<string, unknown>);
+    const write = body.write !== 0 && body.write !== "0" && body.write !== false;
+    if (write) {
+      const sessions = (deps.db.prepare("SELECT session_id, workspace FROM sessions WHERE project_id = ?")
+        .all(projectId) as { session_id: string; workspace: string }[])
+        .map((row) => ({ sessionId: row.session_id, workspace: row.workspace }));
+      return c.json(reconcileProjectDefects(deps.db as unknown as DatabaseSync, projectId, sessions));
+    }
+    return c.json(reconcileProjectDefectsReadonly(deps.db as unknown as DatabaseSync, projectId));
+  });
+
+  /*
+   * P0-4 通知链消费侧：能力变更事件的拉取 / 回执 / 到达摘要。
+   *
+   * 与 SSE 的分工：SSE 只达在线者（toast + 版本对比）；这里回答离线补齐
+   * （游标拉取）和"到底有多少人看到了"（回执）。事件是事实不是命令——
+   * 客户端怎么反应是客户端的事。
+   */
+  app.get("/qa/capability-events", async (c) => {
+    const { projectId, userId } = scope(c);   // 路径参数：/api/projects/:projectId/agents/qa/capability-events
+    const sinceRaw = c.req.query("since");
+    const since = typeof sinceRaw === "string" && sinceRaw ? sinceRaw : null;
+    const limitRaw = c.req.query("limit");
+    const limitParam = limitRaw === undefined ? undefined : Number(limitRaw);
+    try {
+      const events = listCapabilityEvents(deps.db as unknown as DatabaseSync, {
+        projectId,                              // 本项目 + 全局（服务层已定可见性口径）
+        since,
+        limit: limitParam !== undefined && Number.isFinite(limitParam) ? limitParam : undefined,
+      });
+      // 拉取即视为到达：回执记首次到达时间（重复不覆盖）。
+      for (const event of events) {
+        markCapabilityEventReceived(deps.db as unknown as DatabaseSync, event.event_id, userId);
+      }
+      return c.json({ events: events.map((row) => ({ eventId: row.event_id, eventType: row.event_type, scope: row.scope, projectId: row.project_id, agentId: row.agent_id, capabilityId: row.capability_id, versionFrom: row.version_from, versionTo: row.version_to, summary: row.summary, occurredAt: row.occurred_at })), count: events.length });
+    } catch (error) {
+      if (String((error as Error).message).includes("unknown capability event cursor")) {
+        throw new HttpError(400, "invalid_cursor", "游标指向不存在的事件（可能已被清理），从头拉取。");
+      }
+      throw error;
+    }
+  });
+
+  app.post("/qa/capability-events/:eventId/received", async (c) => {
+    const { projectId, userId } = scope(c);
+    const eventId = c.req.param("eventId") ?? "";
+    if (!eventId.startsWith("cevt-")) throw new HttpError(400, "invalid_event", "事件标识无效。");
+    // 事件存在性：不存在的事件记回执没有意义，也喂不进外键。
+    const exists = deps.db.prepare("SELECT 1 AS ok FROM qa_capability_events WHERE event_id = ? AND (project_id IS NULL OR project_id = ?)").get(eventId, projectId) as { ok?: number } | undefined;
+    if (!exists) throw new HttpError(404, "event_not_found", "事件不存在。");
+    const firstTime = markCapabilityEventReceived(deps.db as unknown as DatabaseSync, eventId, userId);
+    return c.json({ eventId, received: true, firstTime });
+  });
+
+  app.get("/qa/capability-events/:eventId/receipts", async (c) => {
+    const { projectId } = scope(c);
+    const eventId = c.req.param("eventId") ?? "";
+    if (!eventId.startsWith("cevt-")) throw new HttpError(400, "invalid_event", "事件标识无效。");
+    const exists = deps.db.prepare("SELECT 1 AS ok FROM qa_capability_events WHERE event_id = ? AND (project_id IS NULL OR project_id = ?)").get(eventId, projectId) as { ok?: number } | undefined;
+    if (!exists) throw new HttpError(404, "event_not_found", "事件不存在。");
+    return c.json(capabilityEventReceiptSummary(deps.db as unknown as DatabaseSync, eventId));
   });
 }

@@ -35,6 +35,10 @@
 5. **边界要精确**。上限 50 就写"51 个字符"，并在 `data_checks` 声明长度目标；不拿 86 这种任意值冒充边界，也不用临时脚本数数。
 6. **锚点只引用已验证的**。页面锚点、元素定位、测试资产必须是 verified 条目；缺就写明缺口交给队长安排探索，不自造选择器，也不为能跑而降低预期。
 7. **未确认的预期标出来**。进 `assumptions` 或 `observations`，不进通过/失败标准；有真实业务歧义才提问，不为自己的推测去问用户。
+8. **verified 不是你的字段**。你产出的一律是 unverified proposal：`state: verified`、
+   `confirmed_by`、`verified_at` 是人确认后程序写入的（确认卡点回填后经 `expectation.confirm`
+   写回），你写了也会被剥离并报告。模型推导（source.type=model）转正后来源改写为 human——
+   转正的凭证是人签的字，不是你的推测。
 
 ## 材料在哪
 

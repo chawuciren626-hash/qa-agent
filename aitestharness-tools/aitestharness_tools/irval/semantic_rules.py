@@ -279,6 +279,41 @@ def check_verdict(doc: dict, findings: list[E.Finding]) -> None:
         ))
 
 
+def check_unverified_pass(doc: dict, findings: list[E.Finding]) -> None:
+    """V-39 `EXPECT_UNVERIFIED_PASS`：预期未被确认时不许给 pass（v1.1）。
+
+    这是 oracle problem 的机器防线。前面五道闸保证「产物自洽」，
+    但它们对「预期本身读错了」完全无感——一条把「满 100 减 10」读成
+    「满 100 打 9 折」的用例，自洽、有血缘、有版本戳，跑出来的绿色
+    比没有报告更危险。
+
+    单产物内能判的是**自相矛盾**：`verdict_cap` 已经说了「上限只到
+    inconclusive」，`verdict` 却还是 `pass`。跨产物版（真去查每条
+    expected 的 state）在 xref_rules.py 的 V-39 里。
+
+    为什么不合并成一条：语义层不知道 test_point 长什么样，
+    硬要它去查就是让语义层依赖外部产物，层次会糊。
+    """
+    if doc.get("type") != "exec":
+        return
+    if doc.get("verdict") != "pass":
+        return
+    cap = doc.get("verdict_cap")
+    if not isinstance(cap, dict):
+        return
+    ceiling = cap.get("ceiling")
+    applied = cap.get("applied")
+    if ceiling == "inconclusive" or applied is True:
+        pending = cap.get("unverified_assertions") or []
+        detail = f"（未确认断言：{pending}）" if pending else ""
+        findings.append(E.Finding(
+            "V-39", E.EXPECT_UNVERIFIED_PASS, "verdict",
+            "预期未被人工确认，verdict 上限只到 inconclusive，不许给 pass——"
+            f"「不知道」必须作为结论输出，不能拿 pass 冒充{detail}",
+            action=E.ACTION_FORCE_INCONCLUSIVE, layer="M",
+        ))
+
+
 def check_inconclusive(doc: dict, findings: list[E.Finding]) -> None:
     """V-21 inconclusive 必须有原因；非 inconclusive 不得带原因。"""
     if doc.get("type") != "exec":
@@ -308,6 +343,7 @@ RULES = [
     check_wait,
     check_locator,
     check_verdict,
+    check_unverified_pass,    # V-39：放在 V-20 之后——先判"断言是否都过"，再判"预期是否可信"
     check_inconclusive,
 ]
 

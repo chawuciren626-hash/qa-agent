@@ -52,6 +52,7 @@
  * user-event subscription) and republishes the store's state through the same context value
  * as before. Mutations read current values via store.getState() (the old refs' job).
  */
+import { useCapabilityEvents } from "../features/capability/use-capability-events";
 import {
   createContext,
   useCallback,
@@ -105,6 +106,8 @@ import {
 } from "../lib/machine-agent-lists";
 import { setTerminalMachines } from "../lib/terminal-machines";
 import { machineIdOf } from "../lib/workspace-machines";
+// P0-4c：能力变更 toast——后台改配置 3 秒内用户端可见的最后一环。
+import { toastInfo } from "@prismshadow/penguin-ui";
 import {
   SIDEBAR_PAGE_SIZE,
   activityKeyOf,
@@ -1549,6 +1552,20 @@ export function applyUserEvent(
     if (source === null) onWebUpdated();
     return;
   }
+  // P0-4c：能力变更事实到达（Agent 配置/Skill/MCP/插件被后台改动）。事件是事实不是
+  // 命令——toast 摘要原文，怎么反应（刷新/进对比页）由用户定；scope=project 且非本
+  // 项目的事件静默跳过（别家项目的配置变化不打扰本页），global（模型目录等）全员可见。
+  // 离线补齐走游标拉取（useCapabilityEvents，拉取即回执）；这里只管在线实时。
+  if (ev.type === "qa_reconcile_findings") {
+    if (ev.projectId === store.getState().projectId)
+      toastInfo(`缺陷对账发现 ${ev.findings} 项待处理差异。`);
+    return;
+  }
+  if (ev.type === "capability_changed") {
+    if (ev.scope === "project" && ev.projectId !== store.getState().projectId) return;
+    toastInfo(ev.summary);
+    return;
+  }
   // A Session now exists that this list did not create — `penguin chat`, another tab, on this
   // server or on a machine. Nothing short of a fetch can put the row in place with everything a
   // row needs (title, workspace, counts), so reload; the same answer schedule_fired gives below,
@@ -1731,6 +1748,7 @@ export function SessionsProvider({ children }: { children: ReactNode }) {
   const { currentProject, agents } = useProject();
   const canReadMachines = useAuth().user?.isAdmin === true;
   const projectId = currentProject?.projectId ?? null;
+  useCapabilityEvents(projectId);
   // Stable key for the Agent set: the list object is a new reference on every reload,
   // so join the ids to avoid unnecessary reloads.
   const agentIdsKey = agents.map((a) => a.agentId).join(",");

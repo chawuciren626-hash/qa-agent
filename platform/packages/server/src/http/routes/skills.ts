@@ -35,10 +35,18 @@ export interface SkillsRouteDeps {
   config: ServerConfig;
   access: Access;
   authState: import("../../auth/runtime-state.js").AuthRuntimeState;
+  /**
+   * P0-4 通知链：skill 变更（上传/替换/归档/删除）是能力变更发布点——
+   * 落库（qa_capability_events）+ SSE（capability_changed）。可选：测试装配可不给。
+   */
+  db?: import("node:sqlite").DatabaseSync;
+  channels?: Pick<ChannelHub, "broadcast" | "get">;
 }
 import { HttpError } from "../errors.js";
 import { badRequest, readJson, requireString, requireValidId } from "../validate.js";
 import { toSkillItem } from "../../services/plugin-library.js";
+import type { ChannelHub } from "../../runtime/channel.js";
+import { recordCapabilityEvent, publishCapabilityEvent } from "../../services/qa-capability-events.js";
 import {
   MAX_ARCHIVE_BYTES,
   MAX_ARCHIVE_FILES,
@@ -212,6 +220,27 @@ function explicitSkillVersion(skillMd: string): string | null {
 
 /** /api/projects/:p/agents/:a/skills: read, import/export and uninstall are all Project-member operations. */
 export function agentSkillsRoutes(deps: SkillsRouteDeps): Hono<AppEnv> {
+  /**
+   * P0-4 发布点 helper：skill 变更 → capability_changed（落库 + SSE）。
+   * 旁路不是闸门：未装配（测试）或旧库未迁移时静默跳过，不拦 skill 操作。
+   */
+  const announceSkill = (projectId: string, agentId: string, actor: string, skillName: string, action: string) => {
+    if (!deps.db || !deps.channels) return;
+    try {
+      publishCapabilityEvent(deps.channels as unknown as Pick<ChannelHub, "broadcast" | "get">,
+        recordCapabilityEvent(deps.db, {
+          eventType: "skill",
+          scope: "project",
+          projectId,
+          agentId,
+          capabilityId: skillName,
+          summary: `Agent ${agentId} 的 Skill ${skillName} 已${action}`,
+          changedBy: actor,
+        }), deps.db);
+    } catch {
+      // 通知链失败不拦业务（旁路不是闸门）
+    }
+  };
   const app = new Hono<AppEnv>();
   const markerFor = async (projectId: string, agentId: string): Promise<{ localSkillOverrides?: string[] } | null> => {
     const file = path.join(deps.config.root, projectId, "agents", agentId, "agent_state", "shared-agent.json");
@@ -302,6 +331,7 @@ export function agentSkillsRoutes(deps: SkillsRouteDeps): Hono<AppEnv> {
     const file = path.join(skillsDir(deps.config.root, projectId, agentId), name, "SKILL.md");
     if (await fs.access(file).then(() => true, () => false)) throw new HttpError(409, "skill_exists", `Skill is already installed: ${name}`);
     await replaceSkillDirectory(path.dirname(file), new Map([["SKILL.md", authoredSkill(body, name)]]));
+    announceSkill(projectId, agentId, c.var.user.userId, name, "创建");
     return c.json(await listResponse(projectId, agentId), 201);
   });
 
@@ -320,6 +350,7 @@ export function agentSkillsRoutes(deps: SkillsRouteDeps): Hono<AppEnv> {
     const next = new Map(Object.entries(files).map(([file, data]) => [file.slice(name.length + 1), data] as const));
     next.set("SKILL.md", authoredSkill(body, name, strFromU8(files[`${name}/SKILL.md`]!)));
     await replaceSkillDirectory(dir, next);
+    announceSkill(projectId, agentId, c.var.user.userId, name, "更新");
     return c.json(await listResponse(projectId, agentId));
   });
 
@@ -375,6 +406,7 @@ export function agentSkillsRoutes(deps: SkillsRouteDeps): Hono<AppEnv> {
     // staged and swapped in, so no stale file survives and an interrupted import leaves no
     // half-written Skill behind (subdirectories kept).
     await replaceSkillDirectory(dir, skill.files);
+    announceSkill(projectId, agentId, c.var.user.userId, skill.name, overwrite ? "重新安装" : "安装");
     return c.json(await listResponse(projectId, agentId), 201);
   });
 
@@ -438,6 +470,7 @@ export function agentSkillsRoutes(deps: SkillsRouteDeps): Hono<AppEnv> {
       throw new HttpError(404, "not_found", `Skill is not installed: ${name}`);
     }
     await removeSkill(deps.config.root, projectId, agentId, name);
+    announceSkill(projectId, agentId, c.var.user.userId, name, "删除");
     return c.body(null, 204);
   });
 

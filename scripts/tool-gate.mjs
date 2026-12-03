@@ -27,6 +27,9 @@ export const CALLABLE_STAGE_TOOL_IDS = Object.freeze([
   'requirement.testability', 'requirement.acceptance', 'testpoint.coverage',
   'irval.check', 'plan.gates', 'report.reviewer', 'defect.evidence', 'defect.tools',
   'regression.impact', 'regression.select',
+  // P0-1c：判定链收口三件套——封顶器（执行收尾必调）、确认流（人确认后 program 写入）、
+  // 预期指纹变化（报告层只许转抄程序对比结果）。
+  'verdict.cap', 'expectation.confirm', 'expectation.diff',
 ]);
 
 /**

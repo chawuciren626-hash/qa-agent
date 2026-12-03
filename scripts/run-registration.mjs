@@ -88,6 +88,10 @@ export async function startRun({ projectId, sessionId, runId, env, kind, resourc
 /**
  * 结束登记：facts/sha 读执行器写下的 manifest.json，不自造结论。
  * run 尚未登记（发起登记失败过的）时 finish 得 404——如实返回，不伪造。
+ *
+ * P0-3 缺陷对账不在这一层做：remote 模式下执行器读不到平台 DB（web.db 在
+ * 服务端主机），自动对账挂在服务端 finish 路由（qa-run-execution.ts）经
+ * qaEngineModule("reconcile-defect-ledgers") 调用——同一份实现，执行侧不复制逻辑。
  */
 export async function finishRun({ projectId, sessionId, runId, manifestPath, counts } = {}, endpoint = {}) {
   try {

@@ -471,7 +471,15 @@
     "skills/test-selection/LICENSE.txt",
     "skills/test-selection/SKILL.md",
     "skills/test-selection/references/regression-strategy.md",
-    "tsconfig.playwright.json"
+    "tsconfig.playwright.json",
+    "aitestharness-tools/aitestharness_tools/exec/contract.py",
+    "aitestharness-tools/aitestharness_tools/exec/verdict_cap.py",
+    "aitestharness-tools/aitestharness_tools/expectation/__init__.py",
+    "aitestharness-tools/aitestharness_tools/expectation/confirm.py",
+    "scripts/action-receipt.mjs",
+    "scripts/dispatch-binding.mjs",
+    "scripts/session-lifecycle.mjs",
+    "scripts/trace-index.mjs"
   ],
   "requires_install_generation": [
     "config/session-workspaces.json",

@@ -25,11 +25,16 @@ import {
 import { rememberSelection } from "../../state/project";
 import { AppPalette } from "../palette/app-palette";
 import { openUserEvents } from "../../api/sse";
+// P0-4c：能力变更离线补齐（SSE 在线实时之外的另一条腿——进项目页时按游标拉漏掉的）。
+import { useCapabilityEvents } from "../capability/use-capability-events";
 import { WorkbenchFrame } from "./workbench-tabs";
 
 export function WorkbenchAppPage() {
   const params = useParams();
   const projectId = params["projectId"] ?? "";
+  // P0-4c：进项目页拉漏掉的能力变更（游标起），SSE 到达的部分已实时 toast 过——
+  // 拉取路径上的回执（服务端记）与游标推进让"离线补齐"与"在线实时"合拢成一条链。
+  useCapabilityEvents(projectId || null);
   const agentId = params["agentId"] ?? "";
   const workbenchId = params["workbenchId"] ?? "";
   const tabKey = params["tabKey"];

@@ -93,3 +93,11 @@ test('all exposed stage tools call their Python implementation', { skip: !proces
     }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+
+test('agent cannot manufacture authenticated human expectation approvals', () => {
+  assert.throws(() => validateToolPayload('expectation.confirm', {
+    proposals: [], confirmations: [{ id: 'e1', decision: 'approve', by: 'human:admin' }],
+  }), /authenticated confirmation gate/);
+  assert.doesNotThrow(() => validateToolPayload('expectation.confirm', {proposals: [], confirmations: []}));
+});

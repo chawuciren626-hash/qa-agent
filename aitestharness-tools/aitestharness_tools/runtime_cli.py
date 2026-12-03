@@ -25,9 +25,35 @@ def invoke(tool_id: str, payload: dict) -> object:
         from .irval.pipeline import validate
         result = validate(payload["document"])
         return asdict(result)
+    if tool_id == "verdict.cap":
+        # R1~R5 收口（P0-1）+ 引擎格式自动适配（P0-1d）：
+        # 引擎产出的 exec（plan: {id, version}）先适配为契约格式再走判定链封顶；
+        # 契约格式原样进。store 是同链路产物（plan/case/test_point）；
+        # 不给 = 看不到背书，同样封顶。
+        from .exec.verdict_cap import cap_exec_verdict
+        return cap_exec_verdict(payload["exec"], payload.get("store"),
+                                project=str(payload.get("project") or "unknown"),
+                                module=str(payload.get("module") or "unknown"),
+                                case_ref=payload.get("case_ref") or None)
+    if tool_id == "expectation.confirm":
+        # P0-2 预期确认流：Agent 只产 proposal，人确认后 program 写入。
+        # proposals 里 agent 越权写的 state=verified/confirmed_by 会被剥离并报告（R2）；
+        # 模型来源被确认后改写为 human 来源——转正的凭证是人签的字。
+        if payload.get("confirmations") != []:
+            raise ValueError("human confirmations require the authenticated confirmation gate; agent calls only sanitize proposals")
+        from .expectation.confirm import confirm_expectations
+        return confirm_expectations(payload.get("proposals") or [],
+                                     payload.get("confirmations") or [],
+                                     now=payload.get("now"))
+    if tool_id == "expectation.diff":
+        # P0-2：两版 test_point 的预期指纹变化（程序对比，报告层只许转抄）。
+        # 指纹杆秤与 V-40 同源：source/state 不计——补溯源、人转正不算改预期。
+        from .report.reviewer import expectation_diff
+        return expectation_diff(payload.get("old"), payload.get("new"))
     if tool_id == "report.reviewer":
         from .report.reviewer import extract_facts
-        return extract_facts(payload["execs"])
+        return extract_facts(payload["execs"],
+                             expectation_changes=payload.get("expectation_changes"))
     if tool_id == "defect.evidence":
         from .defect.evidence import build_evidence_pack
         return build_evidence_pack(payload["exec_ir"], payload.get("failed_step"),

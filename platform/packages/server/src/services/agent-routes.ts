@@ -1,7 +1,9 @@
 import { Bind, Component, Use } from "@prismshadow/penguin-core/kernel";
 import type { AppEnv } from "../auth/middleware.js";
 import type { Hono } from "hono";
-import type { AuthState, Clock, Config } from "../hmr/capabilities.js";
+import type { AuthState, Clock, Config, Db, Channels } from "../hmr/capabilities.js";
+import type { DatabaseSync } from "node:sqlite";
+import type { ChannelHub } from "../runtime/channel.js";
 import { memoryRoutes } from "../http/routes/memory.js";
 import { benchmarksRoutes } from "../http/routes/benchmarks.js";
 import { agentSkillsRoutes } from "../http/routes/skills.js";
@@ -74,6 +76,9 @@ export class AgentRoutes {
   @Use() private readonly projectConfig!: ProjectConfigStore;
   @Use() private readonly clock!: Clock;
   @Use() private readonly settings!: Settings;
+  /** P0-4 通知链：skill 变更（上传/替换/归档/删除）是能力变更发布点。 */
+  @Use() private readonly db!: Db;
+  @Use() private readonly channels!: Channels;
   @Bind("agents.memory") memoryRoutes!: Hono<AppEnv>;
   @Bind("agents.benchmarks") benchmarksRoutes!: Hono<AppEnv>;
   @Bind("agents.skills") skillsRoutes!: Hono<AppEnv>;
@@ -86,7 +91,12 @@ export class AgentRoutes {
     const agentConfigService = this.agentConfig;
     this.memoryRoutes = memoryRoutes({ memoryService: this.memory, access, config: this.config });
     this.benchmarksRoutes = benchmarksRoutes({ benchmarks: this.benchmarks, access });
-    this.skillsRoutes = agentSkillsRoutes({ agentConfigService, config: this.config, access, authState: this.authState });
+    this.skillsRoutes = agentSkillsRoutes({
+      agentConfigService, config: this.config, access, authState: this.authState,
+      // P0-4 通知链：skills 写操作 → capability_changed（落库 + SSE）。
+      db: this.db as unknown as DatabaseSync,
+      channels: this.channels as unknown as ChannelHub,
+    });
     const clock = this.clock;
     this.apiRoutes = agentApiRoutes({
       agentApi: this.agentApi,

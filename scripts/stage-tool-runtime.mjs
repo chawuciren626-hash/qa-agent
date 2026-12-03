@@ -21,6 +21,13 @@ export const STAGE_TOOLS = Object.freeze({
   'defect.tools': { stage: 'defects', source: 'defect/tools.py', payload: '{"evidence_packs":evidencePack[],"existing":defectIR[]?,"history":execIR[]?,"exec_ir":execIR?,"preflight":object?,"replay":object?}' },
   'regression.impact': { stage: ['execution', 'api_execution', 'report'], source: 'regression/impact.py', payload: '{"cases":caseIR[],"changed_requirements":string[]?,"changed_modules":string[]?,"explicit_ids":string[]?}' },
   'regression.select': { stage: ['execution', 'api_execution', 'report'], source: 'regression/selector.py', payload: '{"cases":caseIR[],"tier":"smoke"|"core"|"full","budget_s":number?}' },
+  // P0-1c：R1~R5 判定链三件套。verdict.cap 是执行收尾的最后一环——
+  // 无 verified decide 断言背书的 pass 在这里被改写为 inconclusive（P0-1）；
+  // 引擎格式 exec 自动适配契约格式（P0-1d）。expectation.confirm 是人确认后的
+  // program 写入（P0-2：agent 越权字段剥离）。expectation.diff 供报告层转抄。
+  'verdict.cap': { stage: ['execution', 'api_execution', 'report'], source: 'exec/verdict_cap.py', payload: '{"exec":execIR,"store":IR[]?,"project":string?,"module":string?,"case_ref":string?}' },
+  'expectation.confirm': { stage: ['test_cases', 'execution', 'defects'], source: 'expectation/confirm.py', payload: '{"proposals":expectedIR[],"confirmations":[],"now":string?}' },
+  'expectation.diff': { stage: ['test_cases', 'report'], source: 'report/reviewer.py', payload: '{"old":testPointIR?,"new":testPointIR?}' },
 });
 // 浏览器阶段工具由 browser-task.mjs 执行，不能伪装成 Python 确定性工具；
 // 但它们同样需要进入阶段回执，供回归和探索产物引用。
@@ -62,6 +69,10 @@ const object = value => value !== null && typeof value === 'object' && !Array.is
 export function validateToolPayload(toolId, payload) {
   const fail = detail => { throw new CommandUsageError(`Invalid ${toolId} payload: ${detail}`); };
   if (!object(payload)) fail('expected JSON object');
+  // Agent-supplied actor names are not authenticated human approvals.
+  if (toolId === 'expectation.confirm' &&
+      (!Array.isArray(payload.confirmations) || payload.confirmations.length !== 0))
+    fail('human confirmations require the authenticated confirmation gate; agent calls only sanitize proposals');
   const allowed = {
     'requirement.testability': ['requirement'], 'requirement.acceptance': ['requirement'],
     'testpoint.coverage': ['requirements', 'test_points', 'cases', 'enforce'],
@@ -70,6 +81,9 @@ export function validateToolPayload(toolId, payload) {
     'defect.tools': ['evidence_packs', 'existing', 'history', 'exec_ir', 'preflight', 'replay'],
     'regression.impact': ['explicit_ids', 'changed_requirements', 'changed_modules', 'changed_fragments', 'similar_cases', 'cases', 'quarantine_ids'],
     'regression.select': ['cases', 'tier', 'budget_s'],
+    'verdict.cap': ['exec', 'store', 'project', 'module', 'case_ref'],
+    'expectation.confirm': ['proposals', 'confirmations', 'now'],
+    'expectation.diff': ['old', 'new'],
   }[toolId];
   if (!allowed) fail('unknown tool');
   for (const key of Object.keys(payload)) if (!allowed.includes(key)) fail(`unsupported ${key}`);
@@ -78,6 +92,7 @@ export function validateToolPayload(toolId, payload) {
     'testpoint.coverage': ['requirements', 'test_points'], 'irval.check': ['document'],
     'plan.gates': ['plan'], 'report.reviewer': ['execs'], 'defect.evidence': ['exec_ir'],
     'defect.tools': ['evidence_packs'], 'regression.select': ['cases'],
+    'verdict.cap': ['exec'], 'expectation.confirm': ['proposals', 'confirmations'],
   }[toolId] ?? [];
   for (const key of required) if (!(key in payload)) fail(`missing ${key}`);
   for (const key of ['requirement', 'document', 'plan', 'case', 'exec_ir', 'failed_step', 'baseline',

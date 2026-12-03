@@ -10,7 +10,10 @@ import type { Migration } from "../migration.js";
 export const originEnum: Migration = {
   name: "2026-11-22-origin-enum",
   swapSafe: true,
+  foreignKeysOff: true,
   up(db) {
+    const current = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'qa_tasks'").get() as { sql: string } | undefined;
+    if (current?.sql.includes("'assistant'") && current.sql.includes("'environment'")) return;
     db.exec(`
       CREATE TABLE qa_tasks_new (
         task_id         TEXT PRIMARY KEY,
